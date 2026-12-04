@@ -83,3 +83,43 @@ there. Other tools must read it themselves.
 @CONTRIBUTING.md
 
 @[CONTRIBUTING.md](CONTRIBUTING.md)
+
+## This fork: Limine-extra
+
+This repository is Limine-extra, a fork of
+[Limine](https://github.com/Limine-Bootloader/Limine) that adds systemd's Boot
+Loader Interface, Type #1 and multi-profile UKI entries, and extra TPM
+measurements. It is packaged for Arch Linux by
+[malik05-repo](https://github.com/malik05051/malik05-repo), whose `AGENTS.md`
+and `WORKFLOW_HELP.md` cover the packaging side. Everything above applies to
+the fork's own commits too.
+
+- The working branch is `v12.x`, tracking upstream's `v12.x`. Work on a branch
+  of your own and open a pull request to `v12.x`; the maintainer merges it.
+  Never push to `v12.x` directly, never rewrite its history, and never push,
+  move, or delete a tag: releases are tagged by the maintainer.
+- Bring upstream in with a merge, never a rebase: `git fetch upstream` and
+  `git merge upstream/v12.x`, `upstream` being upstream's repository. Where
+  the merge conflicts, keep both sides, upstream's change and the fork's
+  addition beside it; dropping the fork's side loses one of its features. The
+  fork's code lives mostly in `common/lib/bli.c`, `bls.c`, `smbios.c`,
+  `tpm.c`, `dropin.c`, `hii.c`, `uki.c`, `pe.c`, and `common/menu.c`.
+- After a merge, rebuild with `--enable-werror`, then fix what upstream
+  renamed or restyled under the fork's code (PicoEFI's names, include guards,
+  `defined(X)`) in a commit of its own. Run the checks covering the fork,
+  `make check CHECKFLAGS="-p uefi-x86-64 -k 'uefi.*' -k 'tpm.*'"`, and the
+  style check, `checks/check-style`.
+- The fork's expected values live in its checks: the `LoaderFeatures` bits in
+  `checks/cases/uefi.py`, and the SMBIOS measurement prompts in
+  `checks/cases/tpm.py`. A feature that changes them changes them in the same
+  commit.
+- A release is tagged `vX.Y.Z-extra` after upstream's `X.Y.Z`, or
+  `vX.Y.Z-extra.N` for the Nth release on the same upstream number, with a
+  dot: the release workflow refuses a second hyphen. The package's version is
+  derived from the tag, so the tag's form is not to be changed.
+- Secure Boot behaviour is upstream's and stays so: with a config hash
+  enrolled, the editor, the UEFI Shell key, and unhashed paths are refused.
+  Do not loosen it.
+- Never run `bootctl install`, `update`, `remove`, or `cleanup` on the
+  maintainer's machine, and never suggest rebooting a Secure Boot machine
+  before `sbctl verify` shows every EFI binary signed.
