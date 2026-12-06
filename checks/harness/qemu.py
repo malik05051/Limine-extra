@@ -190,6 +190,49 @@ def char_qcode(c):
     raise ValueError(f'no qcode for {c!r}')
 
 
+def char_keys(c):
+    """The qcodes to press together to type c."""
+    code, shift = char_qcode(c)
+    return ('shift', code) if shift else (code,)
+
+
+# What QEMU's PS/2 and USB keyboards queue for a guest yet to read it: 16
+# scancode bytes, a key's press and release taking one each, or two each for
+# a key prefixed with 0xe0. They drop what comes past that, as do the keys of
+# a burst sent while the host stalls the guest.
+KEY_QUEUE = 16
+_PREFIXED = {'up', 'down', 'left', 'right', 'home', 'end', 'pgup', 'pgdn', 'insert', 'delete', 'kp_enter',
+             'kp_divide', 'ctrl_r', 'alt_r', 'meta_l', 'meta_r', 'menu'}
+
+
+def key_cost(*keys):
+    """The scancode bytes pressing keys together queues."""
+    return sum(4 if k in _PREFIXED else 2 for k in keys)
+
+
+# Keys as bytes on the serial line, all but Delete single bytes that a host
+# stalling the guest cannot split, arrows and the like as the Ctrl+<letter>
+# Limine reads in their place.
+_SERIAL_KEYS = {'ret': '\r', 'spc': ' ', 'tab': '\t', 'backspace': '\b', 'esc': '\x1b', 'home': '\x01',
+                'end': '\x05', 'up': '\x10', 'down': '\x0e', 'left': '\x02', 'right': '\x06', 'f10': '\x18',
+                'delete': '\x1b[3~'}
+_SERIAL_KEYS.update({qcode: c for c, qcode in _QCODES.items() if qcode not in _SERIAL_KEYS})
+_SERIAL_SHIFTED = {_QCODES.get(base, base): c for c, base in _SHIFTED.items()}
+
+
+def serial_keys(*keys):
+    """What the serial line carries for pressing keys (qcodes) together."""
+    *mods, key = keys
+    if not mods and (key in _SERIAL_KEYS or len(key) == 1):
+        return _SERIAL_KEYS.get(key, key).encode()
+    letter = len(key) == 1 and key.isalpha()
+    if mods == ['shift'] and (key in _SERIAL_SHIFTED or letter):
+        return _SERIAL_SHIFTED.get(key, key.upper()).encode()
+    if mods == ['ctrl'] and letter:
+        return bytes([ord(key) & 0x1f])
+    raise ValueError(f'no serial line bytes for {keys}')
+
+
 class Machine:
     """One QEMU instance, paused at creation until start() connects it all."""
 
@@ -208,6 +251,11 @@ class Machine:
         self.nudge = nudge
         self.nudge_stop = threading.Event()
         self.nudge_thread = None
+        # The scancode bytes of the keys sent since a check last saw them
+        # take effect.
+        self.keys_unseen = 0
+        # Whether keys go to the serial line rather than the keyboard.
+        self.keys_on_serial = False
 
     def start(self):
         os.makedirs(self.workdir, exist_ok=True)
@@ -269,7 +317,9 @@ class Machine:
         return self.streams[name]
 
     def wait_for(self, name, pattern, timeout=30, start=0):
-        return self.streams[name].wait_for(pattern, timeout * self.timeout_scale, start, self)
+        found = self.streams[name].wait_for(pattern, timeout * self.timeout_scale, start, self)
+        self.keys_taken()
+        return found
 
     def wait_exit(self, timeout=30):
         try:
@@ -277,29 +327,45 @@ class Machine:
         except subprocess.TimeoutExpired:
             raise CheckTimeout(f'QEMU did not exit within {timeout}s')
 
-    def send_key(self, *keys, hold_ms=None):
-        """Press keys (qcodes) together, e.g. send_key('ctrl', 'x')."""
+    def keys_taken(self):
+        """Note that the keys sent so far have been seen taking effect."""
+        self.keys_unseen = 0
+
+    def keys_room(self):
+        """The scancode bytes more keys can queue before any are seen taking
+        effect, the release of a key last seen still queued at most."""
+        return KEY_QUEUE - 2 - self.keys_unseen
+
+    def send_key(self, *keys, hold_ms=None, may_drop=False):
+        """Press keys (qcodes) together, e.g. send_key('ctrl', 'x'). Unless
+        losing them does no harm (may_drop), the keys sent since a check last
+        saw them take effect must fit what the keyboards queue."""
+        if not may_drop:
+            cost = key_cost(*keys)
+            if cost > self.keys_room():
+                raise ValueError(f'{keys}: more keys than QEMU queues for a stalled guest; wait for those '
+                                 'sent to take effect first')
+            self.keys_unseen += cost
+        if self.keys_on_serial:
+            self.streams['serial'].write(serial_keys(*keys))
+            return
         args = {'keys': [{'type': 'qcode', 'data': k} for k in keys]}
         if hold_ms is not None:
             args['hold-time'] = hold_ms
         self.qmp.cmd('send-key', **args)
 
-    def press(self, *seq, delay=0.15):
+    def press(self, *seq, delay=0.15, may_drop=False):
         """Press keys one after another; each item is a qcode or a tuple."""
         for k in seq:
             if isinstance(k, (tuple, list)):
-                self.send_key(*k)
+                self.send_key(*k, may_drop=may_drop)
             else:
-                self.send_key(k)
+                self.send_key(k, may_drop=may_drop)
             time.sleep(delay)
 
     def type_text(self, text, delay=0.08):
         for c in text:
-            code, shift = char_qcode(c)
-            if shift:
-                self.send_key('shift', code)
-            else:
-                self.send_key(code)
+            self.send_key(*char_keys(c))
             time.sleep(delay)
 
     def mouse_move(self, dx, dy):
