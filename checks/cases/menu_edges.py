@@ -4,9 +4,9 @@ from harness.api import check
 from harness.media import HostFile
 from harness.ports import ALL_PORTS, UEFI_PORTS
 from harness.screen import Font
-from cases._common import screen_text, wait_panic
-from cases.menu import (KERNEL, boot_menu, booted_cmdline, entry_cells, menu_entry, nothing_booted, tree_menu,
-                        wait_menu)
+from cases._common import menu_boot, menu_config, screen_text, wait_panic
+from cases.menu import (KERNEL, boot_menu, booted_cmdline, cursor_between, entry_cells, menu_entry, nothing_booted,
+                        tree_menu, type_in, wait_cursor, wait_menu)
 
 # The menu and the editor at their edges: what does not fit the screen, keys
 # beyond the arrows, entries that cannot boot. What the code alone decides is
@@ -81,7 +81,7 @@ def menu_blank_entry(t):
         t.wait_text(m, 'B Blank Entry' if 'First' in config else 'Blank')
         m.press('b')
         t.wait_text(m, 'Blank Entry')
-        m.type_text(f'protocol: limine\npath: {KERNEL}\ncmdline: typed in')
+        type_in(t, m, f'protocol: limine\npath: {KERNEL}\ncmdline: typed in')
         t.wait_text(m, 'cmdline: typed in')
         m.press('f10')
         t.expect_eq(booted_cmdline(t, m), 'typed in', 'the typed entry booted')
@@ -99,18 +99,13 @@ def menu_protocol_errors(t):
     if not t.port.is_x86:
         cases += [('/MB1\n    protocol: multiboot1\n', 'Unsupported protocol specified.'),
                   ('/MB2\n    protocol: multiboot2\n', 'Unsupported protocol specified.')]
-    m = boot_menu(t, 'timeout: no\n' + ''.join(text for text, _ in cases)
-                  + f'/Foreign\n    protocol: {foreign}\n')
+    m = boot_menu(t, menu_config([text for text, _ in cases]) + f'/Foreign\n    protocol: {foreign}\n')
     t.check('Foreign' not in screen_text(wait_menu(t, m)), f'the {foreign} entry not listed')
     for i, (text, want) in enumerate(cases):
-        wait_menu(t, m)
-        m.press('home', *['down'] * i, delay=0.05)
-        m.press('ret')
-        msg, scr = wait_panic(t, m)
+        msg, scr = menu_boot(t, m, i)
         t.expect_eq(msg, want, text.split('\n')[0])
         if 'multiboot' in text:
             t.check('is not available on non-x86 architectures' in screen_text(scr), 'says why')
-        m.press('ret')
 
 
 def editor_entry(cmdline, extra=''):
@@ -130,6 +125,7 @@ def menu_editor_long_lines(t):
     t.check(any(row.rstrip().endswith('→') for row in rows), 'a row ends with →')
     t.check(any(row.lstrip().startswith('←') or row.startswith('←') for row in rows), 'the next starts with ←')
     m.press('down', 'down', 'end')
+    wait_cursor(t, m, '059-')
     m.type_text('X')
     m.press('f10')
     t.expect_eq(booted_cmdline(t, m), cmdline + 'X', 'the whole line booted, edited at its end')
@@ -153,6 +149,8 @@ def menu_editor_scrolling(t):
     """An entry longer than the editor window scrolls with the cursor, arrows
     in the frame showing what is out of view [intent]."""
     comments = ''.join(f'    # comment line {i:02}\n' for i in range(60))
+    lines = ['protocol: limine', f'path: {KERNEL}', 'cmdline: scrolled']
+    lines += [f'# comment line {i:02}' for i in range(60)]
     m = boot_menu(t, 'timeout: no\n' + editor_entry('scrolled', comments))
     wait_menu(t, m)
     m.press('e')
@@ -160,11 +158,20 @@ def menu_editor_scrolling(t):
     t.check('comment line 59' not in screen_text(scr), 'the last line out of view')
     bottom = [row for row in scr.lines() if '┘' in row]
     t.check(bottom and '↓' in bottom[0], 'more below: ↓ in the bottom of the frame')
-    m.press(*['down'] * 70, delay=0.06)
+    at = 0
+    while at < len(lines) - 1:
+        step = min(3, len(lines) - 1 - at)
+        m.press(*['down'] * step)
+        at += step
+        wait_cursor(t, m, '', lines[at])
     scr = t.wait_text(m, 'comment line 59')
     top = [row for row in scr.lines() if '┐' in row]
     t.check(top and '↑' in top[0], 'more above: ↑ in the top of the frame')
-    m.press(*['up'] * 70, delay=0.06)
+    while at > 0:
+        step = min(3, at)
+        m.press(*['up'] * step)
+        at -= step
+        wait_cursor(t, m, '', lines[at])
     scr = t.wait_text(m, 'cmdline: scrolled')
     m.press('f10')
     t.expect_eq(booted_cmdline(t, m), 'scrolled', 'booted unchanged')
@@ -186,8 +193,12 @@ def menu_editor_limits(t):
     wait_menu(t, m)
     m.press('down', 'e')
     t.wait_text(m, 'cmdline: full')
-    m.type_text('zzzzzzzzzzzzzzzzzzzz')
-    scr = t.wait_text(m, 'Buffer full')
+    for typed in range(7, 22, 7):
+        m.type_text('z' * 7)
+        scr = t.wait_screen(m, lambda s: 'Buffer full' in screen_text(s) or cursor_between(s, 'z' * typed),
+                            desc='the keys typed in')
+        if 'Buffer full' in screen_text(scr):
+            break
     t.check('Buffer full' in screen_text(scr), 'the frame says the buffer is full')
 
 
@@ -312,7 +323,7 @@ def menu_long_names(t):
         if typed:
             m.press('b')
             t.wait_text(m, 'Blank Entry')
-            m.type_text(typed)
+            type_in(t, m, typed)
         m.press('f10')
         msg, _ = wait_panic(t, m)
         t.expect_eq(msg, 'Boot protocol not specified for this entry', f'{back}: refused')

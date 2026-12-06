@@ -1,3 +1,49 @@
+2026-11-28  Mintsuki  <mintsuki@protonmail.com>
+
+    *** Release 12.11.3 ***
+
+    Noteworthy changes compared to the previous release, 12.11.2:
+
+    Bug fixes:
+        - UEFI: Fix chainloading on firmware that refuses the memory-mapped
+          device path Limine gives an EFI image, such as the ThinkPad T430's,
+          where every `efi` entry failed with `efi: LoadImage failure`. The
+          image's full device path, its partition's followed by its own, is
+          tried next, unless the refusal was on Secure Boot grounds.
+
+    Miscellaneous:
+        - `configure` says why the target compiler does not work for a port:
+          that it cannot compile for the port's architecture, that it targets
+          another one, or that it rejects CFLAGS_FOR_TARGET or the flags the
+          port is built with.
+        - `make uninstall` no longer reports errors for the directories it
+          keeps or finds already gone.
+        - Update freestanding-lgrt.
+        - Miscellaneous improvements.
+
+2026-11-27  Mintsuki  <mintsuki@protonmail.com>
+
+    *** Release 12.11.2 ***
+
+    Noteworthy changes compared to the previous release, 12.11.1:
+
+    Bug fixes:
+        - UEFI: Skip a GOP that has no modes, as that of a GPU with no display
+          attached is on several Minisforum AMD machines. Their firmware
+          returns success from QueryMode() without writing the mode
+          information, and freeing what Limine found in its place hung the
+          boot, as it has since 12.9.4, which 12.9.6 did not fix. Fixes #701.
+        - UEFI: Pass over any graphics mode whose information QueryMode()
+          returns success for without writing it, and leave alone a GOP whose
+          current mode that is.
+
+    Miscellaneous:
+        - Drop the measured boot code for EFI_CC_MEASUREMENT_PROTOCOL, which
+          only confidential computing guests offer: Limine has never been able
+          to run as one, and README.md now says that such guests are not
+          supported.
+        - Miscellaneous improvements.
+
 2026-11-21  Mintsuki  <mintsuki@protonmail.com>
 
     *** Release 12.11.1 ***

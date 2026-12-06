@@ -172,6 +172,15 @@ static uint64_t parse_hex(const char *s, const char **end) {
     return v;
 }
 
+static efi_status parse_status(const char *s, const char **end) {
+    efi_status status = (efi_status)parse_hex(s, end);
+    if (sizeof(efi_status) == 8 && (uint64_t)status >> 31 == 1) {
+        // Written as a 32-bit error code: give it a 64-bit status's error bit.
+        status = (efi_status)(((uint64_t)status & 0x7fffffff) | ((uint64_t)1 << 63));
+    }
+    return status;
+}
+
 static bool parse_guid(const char *s, struct efi_guid *g) {
     // xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
     if (slen(s) < 36) {
@@ -306,6 +315,11 @@ static void cmd_info(void) {
         bs->handle_protocol(loaded->device_handle, &dpg, (void **)&dev);
     }
     put_devpath(dev);
+    out("\nK loaded_image_device_path=");
+    struct efi_guid lidpg = EFI_LOADED_IMAGE_DEVICE_PATH_PROTOCOL_GUID;
+    struct efi_device_path_protocol *lidp = NULL;
+    bs->handle_protocol(self, &lidpg, (void **)&lidp);
+    put_devpath(lidp);
     out("\nK image_code_type=%u\n", (uint64_t)loaded->image_code_type);
     struct efi_guid lig = EFI_LOADED_IMAGE_PROTOCOL_GUID;
     struct efi_loaded_image_protocol *parent = NULL;
@@ -356,17 +370,26 @@ struct fake_gop {
     struct efi_edid_active_protocol edid;
     bool started;
     bool no_display;
+    bool no_modes;
+    bool mode1_unwritten;
 };
 
 // Bit 0: QueryMode() says EFI_NOT_STARTED until SetMode() is called. Bit 1:
 // SetMode() refuses mode 1, the EDID's. Bit 2: the framebuffer lies in boot
 // services data, half a page into its pages. Bit 3: a GPU with no display
 // attached: no EDID, a current mode of 0x0 with no framebuffer, and a
-// SetMode() that never returns.
+// SetMode() that never returns. Bit 4: as bit 3, but with no modes at all,
+// and a QueryMode() that returns EFI_SUCCESS without writing its outputs.
+// Bit 5: once installed, QueryMode() returns EFI_SUCCESS for mode 1 without
+// writing its outputs, and reports what they held. Bit 6: mode 1 is the
+// current mode.
 #define FAKEGOP_NOT_STARTED 1
 #define FAKEGOP_MODE1_FAILS 2
 #define FAKEGOP_BS_DATA 4
 #define FAKEGOP_NO_DISPLAY 8
+#define FAKEGOP_NO_MODES 16
+#define FAKEGOP_MODE1_UNWRITTEN 32
+#define FAKEGOP_MODE1_CURRENT 64
 static uint64_t fakegop_flags;
 static efi_physical_address fake_fb;
 static uint8_t fake_edid[128];
@@ -382,11 +405,19 @@ static void fake_info(struct efi_graphics_output_mode_information *info, uint32_
 
 static efi_status EFI_API fake_query_mode(struct efi_graphics_output_protocol *this, uint32_t n, size_t *size,
                                           struct efi_graphics_output_mode_information **info) {
-    if ((fakegop_flags & FAKEGOP_NOT_STARTED) && !((struct fake_gop *)this)->started) {
+    if (((struct fake_gop *)this)->no_modes) {
+        out("K fakegop.query_without_modes=%u\n", (uint64_t)n);
+        return EFI_SUCCESS;
+    }
+    if ((fakegop_flags & FAKEGOP_NOT_STARTED) != 0 && !((struct fake_gop *)this)->started) {
         return EFI_NOT_STARTED;
     }
     if (n >= FAKE_MODES) {
         return EFI_INVALID_PARAMETER;
+    }
+    if (((struct fake_gop *)this)->mode1_unwritten && n == 1) {
+        out("K fakegop.unwritten=%x\n", (uint64_t)(uintptr_t)*info);
+        return EFI_SUCCESS;
     }
     *info = alloc(sizeof(**info));
     fake_info(*info, n);
@@ -407,7 +438,7 @@ static efi_status EFI_API fake_set_mode(struct efi_graphics_output_protocol *thi
     if (n >= FAKE_MODES) {
         return EFI_UNSUPPORTED;
     }
-    if ((fakegop_flags & FAKEGOP_MODE1_FAILS) && n == 1) {
+    if ((fakegop_flags & FAKEGOP_MODE1_FAILS) != 0 && n == 1) {
         return EFI_DEVICE_ERROR;
     }
     f->started = true;
@@ -432,7 +463,7 @@ static void cmd_fakegop(char *arg) {
     fakegop_flags = *end == ':' ? parse_hex(end + 1, NULL) : 0;
     if (fake_fb == 0) {
         size_t pages = (1280 * 1024 * 4 + 4095) / 4096;
-        if (fakegop_flags & FAKEGOP_BS_DATA) {
+        if ((fakegop_flags & FAKEGOP_BS_DATA) != 0) {
             bs->allocate_pages(
                 EFI_ALLOCATE_ANY_PAGES, EFI_BOOT_SERVICES_DATA, pages + 1, &fake_fb
             );
@@ -461,6 +492,8 @@ static void cmd_fakegop(char *arg) {
     for (uint64_t i = 0; i < count; i++) {
         struct fake_gop *f = alloc(sizeof(*f));
         f->no_display = false;
+        f->no_modes = false;
+        f->mode1_unwritten = false;
         f->gop.query_mode = fake_query_mode;
         f->gop.set_mode = fake_set_mode;
         f->gop.blt = fake_blt;
@@ -469,9 +502,13 @@ static void cmd_fakegop(char *arg) {
         f->mode.info = &f->info;
         f->mode.size_of_info = sizeof(f->info);
         f->mode.frame_buffer_base = fake_fb;
-        fake_set_mode(&f->gop, 0);
-        f->started = !(fakegop_flags & FAKEGOP_NOT_STARTED);
-        if (fakegop_flags & FAKEGOP_NO_DISPLAY) {
+        fake_set_mode(&f->gop, (fakegop_flags & FAKEGOP_MODE1_CURRENT) != 0 ? 1 : 0);
+        f->started = (fakegop_flags & FAKEGOP_NOT_STARTED) == 0;
+        if ((fakegop_flags & FAKEGOP_NO_MODES) != 0) {
+            f->mode.max_mode = 0;
+            f->no_modes = true;
+        }
+        if ((fakegop_flags & (FAKEGOP_NO_DISPLAY | FAKEGOP_NO_MODES)) != 0) {
             f->info.horizontal_resolution = 0;
             f->info.vertical_resolution = 0;
             f->mode.frame_buffer_base = 0;
@@ -482,9 +519,13 @@ static void cmd_fakegop(char *arg) {
         f->edid.edid = fake_edid;
         efi_handle h = NULL;
         efi_status s = bs->install_protocol_interface(&h, &gg, EFI_NATIVE_INTERFACE, &f->gop);
-        if (s == EFI_SUCCESS && i == 0 && !(fakegop_flags & FAKEGOP_NO_DISPLAY)) {
+        if (s == EFI_SUCCESS && i == 0
+         && (fakegop_flags & (FAKEGOP_NO_DISPLAY | FAKEGOP_NO_MODES)) == 0) {
             s = bs->install_protocol_interface(&h, &eg, EFI_NATIVE_INTERFACE, &f->edid);
         }
+        // The firmware queries the modes on installation, and would take
+        // unwritten outputs as written.
+        f->mode1_unwritten = (fakegop_flags & FAKEGOP_MODE1_UNWRITTEN) != 0;
         out("K fakegop.%u=%x\n", i, (uint64_t)s);
     }
     out("K fakegop.fb=%x\n", (uint64_t)fake_fb);
@@ -756,74 +797,9 @@ static uint64_t fnv1a(const uint8_t *p, uint64_t len) {
     return h;
 }
 
-// A CC measurement protocol over no hardware, as Limine finds on Intel TDX
-// and AMD SEV: it maps PCRs to MRs as TDX does (PCR 0 to the MRTD, 1 and 7 to
-// RTMR[0], 2 to 6 to RTMR[1], 8 to 15 to RTMR[2]), and reports each call.
-// Flags: 1 has MapPcrToMrIndex() fail, 2 HashLogExtendEvent(), 4
-// GetEventLog(); 8 has HashLogExtendEvent() report the event log full.
-static uint32_t fakecc_flags;
-
-static efi_status EFI_API fakecc_capability(struct efi_cc_measurement_protocol *this,
-                                            struct efi_cc_boot_service_capability *cap) {
-    (void)this;
-    cap->structure_version = (struct efi_cc_version){ 1, 0 };
-    cap->protocol_version = (struct efi_cc_version){ 1, 0 };
-    cap->hash_algorithm_bitmap = EFI_CC_BOOT_HASH_ALG_SHA384;
-    cap->supported_event_logs = EFI_CC_EVENT_LOG_FORMAT_TCG_2;
-    cap->cc_type = (struct efi_cc_type){ EFI_CC_TYPE_INTEL_TDX, 0 };
-    return EFI_SUCCESS;
-}
-
-static efi_status EFI_API fakecc_event_log(struct efi_cc_measurement_protocol *this, efi_cc_event_log_format format,
-                                           efi_physical_address *location, efi_physical_address *last,
-                                           bool *truncated) {
-    (void)this;
-    out("K cc.event_log=%x\n", (uint64_t)format);
-    if (fakecc_flags & 4) {
-        return EFI_DEVICE_ERROR;
-    }
-    *location = 0;
-    *last = 0;
-    *truncated = false;
-    return EFI_SUCCESS;
-}
-
-static efi_status EFI_API fakecc_extend(struct efi_cc_measurement_protocol *this, uint64_t flags,
-                                        efi_physical_address data, uint64_t len, struct efi_cc_event *event) {
-    (void)this;
-    out("K cc.extend=%u %x %x %x %u %e\n", (uint64_t)event->header.mr_index, (uint64_t)event->header.event_type,
-        (uint64_t)flags, fnv1a((const uint8_t *)(uintptr_t)data, len), (uint64_t)len, (const char *)event->event);
-    return (fakecc_flags & 2) ? EFI_DEVICE_ERROR : (fakecc_flags & 8) ? EFI_VOLUME_FULL : EFI_SUCCESS;
-}
-
-static efi_status EFI_API fakecc_map(struct efi_cc_measurement_protocol *this, efi_tcg_pcrindex pcr, efi_cc_mr_index *mr) {
-    (void)this;
-    out("K cc.map=%u\n", (uint64_t)pcr);
-    if ((fakecc_flags & 1) || pcr > 15) {
-        return EFI_INVALID_PARAMETER;
-    }
-    *mr = pcr == 0 ? 0 : pcr == 1 || pcr == 7 ? 1 : pcr <= 6 ? 2 : 3;
-    return EFI_SUCCESS;
-}
-
-static struct efi_cc_measurement_protocol fakecc = { fakecc_capability, fakecc_event_log, fakecc_extend, fakecc_map };
-static bool fakecc_pending;
-
-// Installed by chain: once the image is loaded, for firmware that measures
-// the images it loads not to measure that one through it.
-static void cmd_fakecc(char *arg) {
-    fakecc_flags = (uint32_t)parse_hex(arg, NULL);
-    fakecc_pending = true;
-}
-
-static void install_fakecc(void) {
-    struct efi_guid g = EFI_CC_MEASUREMENT_PROTOCOL_GUID;
-    efi_handle h = NULL;
-    out("K fakecc=%x\n", (uint64_t)bs->install_protocol_interface(&h, &g, EFI_NATIVE_INTERFACE, &fakecc));
-}
-
-// A TCG2 protocol over no TPM that claims one, reporting each call. Flags as
-// the CC protocol's, but for 1, which it has no use for.
+// A TCG2 protocol over no TPM that claims one, reporting each call. Flags: 2
+// has HashLogExtendEvent() fail, 4 GetEventLog(); 8 has HashLogExtendEvent()
+// report the event log full, and GetEventLog() a truncated log.
 static uint32_t faketcg2_flags;
 
 static efi_status EFI_API faketcg2_capability(struct efi_tcg2_protocol *this, struct efi_tcg2_boot_service_capability *cap) {
@@ -864,7 +840,8 @@ static struct efi_tcg2_protocol faketcg2 = { faketcg2_capability, faketcg2_event
                                       NULL };
 static bool faketcg2_pending;
 
-// Installed by chain, as the CC protocol is.
+// Installed by chain: once the image is loaded, for firmware that measures the
+// images it loads not to measure that one through it.
 static void cmd_faketcg2(char *arg) {
     faketcg2_flags = (uint32_t)parse_hex(arg, NULL);
     faketcg2_pending = true;
@@ -891,9 +868,6 @@ static void cmd_chain(char *arg) {
     out("K chain.load=%x\n", (uint64_t)s);
     if (s != EFI_SUCCESS) {
         return;
-    }
-    if (fakecc_pending) {
-        install_fakecc();
     }
     if (faketcg2_pending) {
         install_faketcg2();
@@ -922,11 +896,7 @@ static void cmd_chain(char *arg) {
 
 static efi_status cmd_exit(char *arg) {
     const char *e;
-    size_t status = (size_t)parse_hex(arg, &e);
-    if (sizeof(size_t) == 8 && (uint64_t)status >> 31 == 1) {
-        // Written as a 32-bit error code: give it a 64-bit status's error bit.
-        status = (size_t)(((uint64_t)status & 0x7fffffff) | ((uint64_t)1 << 63));
-    }
+    efi_status status = parse_status(arg, &e);
     if (*e == '@') {
         e++;
         size_t n = slen(e);
@@ -1455,6 +1425,58 @@ static void cmd_ebsfail(char *arg) {
     out("K ebsfail=0\n");
 }
 
+static efi_image_load real_load_image;
+static efi_status loadimagefail_status;
+
+static const char *devpath_kind(struct efi_device_path_protocol *dp) {
+    if (dp == NULL) {
+        return "none";
+    }
+    if (dp->type == EFI_HARDWARE_DEVICE_PATH && dp->sub_type == EFI_HW_MEMMAP_DP) {
+        return "memmap";
+    }
+    while (!efi_is_device_path_end_type(dp) && efi_device_path_node_length(dp) >= 4) {
+        if (dp->type == EFI_MEDIA_DEVICE_PATH && dp->sub_type == EFI_MEDIA_FILEPATH_DP) {
+            return "file";
+        }
+        dp = efi_next_device_path_node(dp);
+    }
+    return "other";
+}
+
+static efi_status EFI_API failing_load_image(
+    bool boot_policy,
+    efi_handle parent,
+    struct efi_device_path_protocol *dp,
+    void *source,
+    size_t source_size,
+    efi_handle *image
+) {
+    const char *kind = devpath_kind(dp);
+    efi_status s = loadimagefail_status;
+    if (!sprefix(kind, "memmap")) {
+        s = real_load_image(boot_policy, parent, dp, source, source_size, image);
+    }
+    // On a line of its own, after whatever the caller printed.
+    out("\nK loadimage=%s:%x\n", kind, (uint64_t)s);
+    return s;
+}
+
+// LoadImage() refusing a memory-mapped device path with a status (hex), as
+// the ThinkPad T430's firmware does with EFI_INVALID_PARAMETER; each call is
+// reported as loadimage=KIND:STATUS, KIND being memmap, file, other, or none:
+// loadimagefail:STATUS.
+static void cmd_loadimagefail(char *arg) {
+    loadimagefail_status = parse_status(arg, NULL);
+    real_load_image = bs->load_image;
+    bs->load_image = failing_load_image;
+    bs->hdr.crc32 = 0;
+    uint32_t crc = 0;
+    bs->calculate_crc32(bs, bs->hdr.header_size, &crc);
+    bs->hdr.crc32 = crc;
+    out("K loadimagefail=0\n");
+}
+
 // An OS loader's own memory type, UEFI 2.11 section 7.2.1, which no firmware
 // allocation shares.
 #define MEMATTR_TYPE 0x80000000
@@ -1686,8 +1708,8 @@ efi_status efi_main(efi_handle image, struct efi_system_table *system_table) {
             cmd_wdfail();
         } else if (sprefix(tok, "ebsfail:")) {
             cmd_ebsfail(tok + 8);
-        } else if (sprefix(tok, "fakecc:")) {
-            cmd_fakecc(tok + 7);
+        } else if (sprefix(tok, "loadimagefail:")) {
+            cmd_loadimagefail(tok + 14);
         } else if (sprefix(tok, "faketcg2:")) {
             cmd_faketcg2(tok + 9);
         } else if (sprefix(tok, "fakedisk:")) {

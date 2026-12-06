@@ -1,3 +1,5 @@
+import re
+
 from harness.api import check
 from harness.media import HostFile
 from harness.ports import UEFI_PORTS
@@ -11,6 +13,15 @@ from cases.chainload import probe_then_limine
 # 800x600 8-bit RGB, others blank-masked, blit-only, or with a pitch below
 # their width, and an EDID that prefers 800x600. Two such GOPs share their
 # memory.
+
+# The probe's FAKEGOP_ flags.
+FAKEGOP_NOT_STARTED = 0x1
+FAKEGOP_MODE1_FAILS = 0x2
+FAKEGOP_BS_DATA = 0x4
+FAKEGOP_NO_DISPLAY = 0x8
+FAKEGOP_NO_MODES = 0x10
+FAKEGOP_MODE1_UNWRITTEN = 0x20
+FAKEGOP_MODE1_CURRENT = 0x40
 
 
 def boot_fake_gop(t, extra=''):
@@ -58,9 +69,14 @@ def gop_pixel_formats(t):
     t.expect_eq(fb, '320x200x16 pitch=640 model=1 r=5:10 g=5:5 b=5:0', '5:5:5 with a reserved bit: 16 bits')
 
 
+def fakegop(flags):
+    """The probe's command for its two GOPs, which takes flags in hex."""
+    return f'fakegop:2:{flags:x}'
+
+
 def boot_fake_gop_only(t, flags):
     """The probe's two GOPs alone, the machine having no display of its own."""
-    m = probe_then_limine(t, f'fakegop:2:{flags}',
+    m = probe_then_limine(t, fakegop(flags),
                           'timeout: 0\n' + entry('Test', path='boot():/boot/kernel.elf', cmdline='x'),
                           {'/boot/kernel.elf': HostFile(kernel_file(t, 'full'))}, display=False)
     r = t.kernel_report(m)
@@ -75,10 +91,10 @@ def gop_not_started_or_refusing(t):
     firmware's did until SetMode() was called, is started in its first mode
     where no framebuffer was found before it, and passed over otherwise; a
     mode SetMode() refuses is passed over for another."""
-    r = boot_fake_gop_only(t, 1)
+    r = boot_fake_gop_only(t, FAKEGOP_NOT_STARTED)
     t.expect_eq(r.int('framebuffer.count'), 1, 'one framebuffer: the first GOP started, the second passed over')
     t.expect_eq(r['framebuffer.0'], '800x600x32 pitch=3200 model=1 r=8:0 g=8:8 b=8:16', 'the EDID mode, once started')
-    r = boot_fake_gop_only(t, 2)
+    r = boot_fake_gop_only(t, FAKEGOP_MODE1_FAILS)
     fb = r.get('framebuffer.0', '')
     t.check(r.int('framebuffer.count') == 1 and fb and not fb.startswith('800x600'),
             f'the EDID mode refused, another taken: {fb}')
@@ -90,7 +106,7 @@ def gop_framebuffer_in_boot_services_data(t):
     pages, which the memory map hands the OS once boot services exit, is
     passed on as framebuffer memory with the free memory around it cut back
     to whole pages, instead of stopping the boot."""
-    r = boot_fake_gop_only(t, 4)
+    r = boot_fake_gop_only(t, FAKEGOP_BS_DATA)
     t.expect_eq(r.int('framebuffer.count'), 1, 'one framebuffer: the second GOP, over the same memory, left out')
     t.expect_eq(int(r['framebuffer.address'], 16) & 0xfff, 0x800, 'the fake framebuffer, half a page in')
 
@@ -98,14 +114,53 @@ def gop_framebuffer_in_boot_services_data(t):
 @check(ports=UEFI_PORTS, tags=['limine-protocol', 'linux', 'gop', 'hostile'])
 def gop_without_display(t):
     """[intent] The GOPs of GPUs with no display attached, their current mode
-    0x0 with no framebuffer, are left alone rather than set another mode,
-    which such firmware can hang in: the boot goes on without a framebuffer,
-    for the Limine protocol and, on x86, Linux."""
-    r = boot_fake_gop_only(t, 8)
+    0x0 with no framebuffer, are left alone rather than set another mode, as
+    there is nothing to draw on: the boot goes on without a framebuffer, for
+    the Limine protocol and, on x86, Linux."""
+    r = boot_fake_gop_only(t, FAKEGOP_NO_DISPLAY)
     t.expect_eq(r.flag('framebuffer.response'), False, 'no framebuffer response')
     if t.port.is_x86:
         from cases.linux import bzimage, hexint, x86_report
         config = 'timeout: 0\n' + entry('Linux', protocol='linux', path='boot():/bzImage', cmdline='x')
-        m = probe_then_limine(t, 'fakegop:2:8', config, {'/bzImage': bzimage(t)}, display=False)
+        m = probe_then_limine(t, fakegop(FAKEGOP_NO_DISPLAY), config, {'/bzImage': bzimage(t)}, display=False)
         t.expect_eq(hexint(x86_report(t, m), 'si.isvga'), 0, 'Linux: no framebuffer in screen_info')
         m.stop()
+
+
+@check(ports=UEFI_PORTS, tags=['limine-protocol', 'linux', 'gop', 'hostile'])
+def gop_without_modes(t):
+    """[spec] A GOP with no modes, its MaxMode 0 (UEFI 2.11 12.9.2.1), is
+    passed over without a QueryMode() call, which the firmware of some GPUs
+    with no display attached answers with EFI_SUCCESS and its outputs
+    unwritten: the boot goes on without a framebuffer, for the Limine
+    protocol and, on x86, Linux."""
+    r = boot_fake_gop_only(t, FAKEGOP_NO_MODES)
+    t.check('fakegop.query_without_modes' not in r.raw, 'no QueryMode() call on a GOP with no modes')
+    t.expect_eq(r.flag('framebuffer.response'), False, 'no framebuffer response')
+    if t.port.is_x86:
+        from cases.linux import bzimage, hexint, x86_report
+        config = 'timeout: 0\n' + entry('Linux', protocol='linux', path='boot():/bzImage', cmdline='x')
+        m = probe_then_limine(t, fakegop(FAKEGOP_NO_MODES), config, {'/bzImage': bzimage(t)}, display=False)
+        report = x86_report(t, m)
+        t.check('fakegop.query_without_modes' not in report.raw, 'Linux: no QueryMode() call on a GOP with no modes')
+        t.expect_eq(hexint(report, 'si.isvga'), 0, 'Linux: no framebuffer in screen_info')
+        m.stop()
+
+
+@check(ports=UEFI_PORTS, tags=['limine-protocol', 'gop', 'hostile'])
+def gop_mode_information_unwritten(t):
+    """[intent] A mode QueryMode() answers with EFI_SUCCESS and its outputs
+    unwritten, which Limine tells by setting them to NULL first, is passed
+    over: the EDID's for the current mode, and, where it is the current mode,
+    the whole GOP."""
+    def outputs_set_to_null(r, what):
+        seen = re.findall(r'K fakegop\.unwritten=([0-9a-f]+)', r.raw)
+        t.check(len(seen) > 0 and all(v == '0' for v in seen), f'{what}: the outputs set to NULL first: {seen}')
+
+    r = boot_fake_gop_only(t, FAKEGOP_MODE1_UNWRITTEN)
+    outputs_set_to_null(r, 'the EDID mode')
+    t.expect_eq(r.int('framebuffer.count'), 1, 'one framebuffer: the second GOP, over the same memory, left out')
+    t.expect_eq(r['framebuffer.0'], '640x480x16 pitch=1280 model=1 r=5:11 g=6:5 b=5:0', 'the current mode')
+    r = boot_fake_gop_only(t, FAKEGOP_MODE1_UNWRITTEN | FAKEGOP_MODE1_CURRENT)
+    outputs_set_to_null(r, 'the current mode')
+    t.expect_eq(r.flag('framebuffer.response'), False, 'no framebuffer response')

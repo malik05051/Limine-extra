@@ -7,6 +7,7 @@ from harness.ports import ALL_PORTS, UEFI_PORTS
 from harness.report import unescape
 from cases._common import (check_file, check_report_clean, entry, kernel_file, panics_in_turn, read, screen_text,
                            wait_panic)
+from cases.chainload import probe, probe_report
 from cases.multiboot import mb2_kernel, mb2_report, mb2_tags
 
 # Booting over the network, as USAGE.md's BIOS/PXE and UEFI/PXE sections and
@@ -123,6 +124,23 @@ def pxe_mb2_network_tag(t):
     t.expect_eq(options.get(53), bytes([DHCPACK]), '[spec: RFC 2132] message type DHCPACK')
 
 
+@check(ports=UEFI_PORTS, tags=['pxe', 'chainload'])
+def pxe_efi_chainload(t):
+    """An EFI image read off the server is chainloaded from memory, with the
+    cmdline as its load options, the network device Limine booted from as its
+    device, and its path on the server as its file path."""
+    config = 'timeout: 0\n' + entry('Probe', protocol='efi', path='boot():/EFI/probe/probe.efi',
+                                    cmdline='name:netprobe info')
+    m = pxe_boot(t, {'/limine.conf': config}, {'/EFI/probe/probe.efi': probe(t)})
+    r = probe_report(t, m, timeout=120)
+    t.expect_eq(r['options'], 'name:netprobe info', 'load options carry the cmdline')
+    t.expect_eq(unescape(r['file_path']), '\\EFI\\probe\\probe.efi', 'FilePath rooted at the server')
+    device = unescape(r['device_path'])
+    t.check('MAC(' in device, f'device path {device} is the network device')
+    loaded = unescape(r['loaded_image_device_path'])
+    t.check(loaded.startswith('MemoryMapped('), f'LoadImage() given the image in memory: {loaded}')
+
+
 @check(ports=ALL_PORTS, tags=['pxe'])
 def pxe_tftp_off_pxe(t):
     """Off PXE the tftp resource is unavailable (CONFIG.md): the file is
@@ -200,12 +218,10 @@ def pxe_tftp_errors(t):
     cases = [('tftp(10.0.2.300):/m.bin', 'tftp: Invalid ipv4 address: 10.0.2.300'), ('tftp():/missing.bin', None)]
     if not t.port.is_uefi:
         cases.append((f'tftp():{long_name}', None))
-    config = 'timeout: no\n' + ''.join(
-        entry(f'E{i}', path='boot():/boot/kernel.elf', cmdline='x', modules=[(path, None)])
-        for i, (path, _) in enumerate(cases))
-    m = pxe_boot(t, {'/limine.conf': config}, {'/boot/kernel.elf': HostFile(kernel_file(t, 'full')),
-                                               '/m.bin': b'module\n', long_name: b'long\n'})
-    msgs = panics_in_turn(t, m, [f'E{i}' for i in range(len(cases))], timeout=120)
+    entries = [entry(f'E{i}', path='boot():/boot/kernel.elf', cmdline='x', modules=[(path, None)])
+               for i, (path, _) in enumerate(cases)]
+    files = {'/boot/kernel.elf': HostFile(kernel_file(t, 'full')), '/m.bin': b'module\n', long_name: b'long\n'}
+    msgs = panics_in_turn(t, entries, lambda config: pxe_boot(t, {'/limine.conf': config}, files), timeout=120)
     for (path, want), got in zip(cases, msgs):
         want = want or f'limine: Failed to open module with path `{path}`. Is the path correct?'
         t.expect_eq(got, want, path)
