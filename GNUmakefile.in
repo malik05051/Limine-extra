@@ -1,3 +1,8 @@
+# GNU make before 3.81 takes this for an undefined variable.
+ifeq ($(or yes),)
+    $(error GNU make 3.81 or later is required)
+endif
+
 .SUFFIXES:
 .DELETE_ON_ERROR:
 
@@ -65,6 +70,7 @@ PYTHON3 := @PYTHON3@
 CC := @CC@
 CC_FOR_BUILD := @CC_FOR_BUILD@
 CFLAGS_FOR_BUILD := @CFLAGS_FOR_BUILD@
+LDFLAGS_FOR_BUILD := @LDFLAGS_FOR_BUILD@
 
 CPPFLAGS := @CPPFLAGS@
 CFLAGS := @CFLAGS@
@@ -81,7 +87,9 @@ OBJDUMP_FOR_TARGET := @OBJDUMP_FOR_TARGET@
 export OBJDUMP_FOR_TARGET
 READELF_FOR_TARGET := @READELF_FOR_TARGET@
 export READELF_FOR_TARGET
-override CC_FOR_TARGET_IS_CLANG := @CC_FOR_TARGET_IS_CLANG@
+NASM := @NASM@
+export NASM
+override CC_FOR_TARGET_IS_CLANG := @TCH_CC_FOR_TARGET_IS_CLANG@
 
 override WERROR_FLAG := @WERROR_FLAG@
 export WERROR_FLAG
@@ -152,7 +160,8 @@ $(call MKESCAPE,$(BINDIR))/limine-bios-hdd.h: $(call MKESCAPE,$(BINDIR))/limine-
 # The host utility and limlzpack depend on records of the variables they are
 # built with, named after them, which are compared here and remade when they
 # differ.
-override VARSFILES := $(addprefix host-build/,CC CFLAGS CPPFLAGS LDFLAGS LIBS) $(addprefix tools-build/,CC_FOR_BUILD CFLAGS_FOR_BUILD)
+override VARSFILES := $(addprefix host-build/,CC CFLAGS CPPFLAGS LDFLAGS LIBS) \
+    $(addprefix tools-build/,CC_FOR_BUILD CFLAGS_FOR_BUILD LDFLAGS_FOR_BUILD)
 override CHANGED_VARSFILES := $(foreach f,$(VARSFILES),$(shell printf '%s\n' '$(call SHESCAPE,$($(notdir $(f))))' | cmp -s - '$(call SHESCAPE,$(BUILDDIR))/$(f)' 2>/dev/null || echo $(f)))
 .PHONY: FORCE
 FORCE:
@@ -171,7 +180,7 @@ $(call MKESCAPE,$(BINDIR))/limine: $(call MKESCAPE,$(BUILDDIR))/GNUmakefile $(ca
 	$(MAKE) -C '$(call SHESCAPE,$(BINDIR))' limine \
 		CC="$(CC)" \
 		CFLAGS="$(CFLAGS) -Wall -Wextra $(WERROR_FLAG)" \
-		CPPFLAGS='$(CPPFLAGS) $(LIMINE_NO_BIOS) -DLIMINE_DATADIR=\"$(call SHESCAPE,$(datarootdir))/limine\"' \
+		CPPFLAGS='$(CPPFLAGS) $(LIMINE_NO_BIOS) -DLIMINE_DATADIR=\"$(call SHESCAPE,$(call MKESCAPE,$(datarootdir)))/limine\"' \
 		LDFLAGS="$(LDFLAGS)" \
 		LIBS="$(LIBS)"
 
@@ -219,9 +228,12 @@ check-payloads:
 			$(if $(BUILD_UEFI_X86_64),uefi-x86-64) $(if $(BUILD_UEFI_AARCH64),uefi-aarch64) \
 			$(if $(BUILD_UEFI_RISCV64),uefi-riscv64) $(if $(BUILD_UEFI_LOONGARCH64),uefi-loongarch64))'
 
+# The bytecode caches go too, which Python leaves beside the checks when their
+# code is run other than through checks/run-checks.
 .PHONY: check-clean
 check-clean:
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))/checks-build' '$(call SHESCAPE,$(BUILDDIR))/checks-results'
+	find '$(call SHESCAPE,$(SRCDIR))/checks' -type d -name __pycache__ -prune -exec rm -rf {} +
 
 .INTERMEDIATE: edk2-ovmf-bins.tar.gz
 edk2-ovmf-bins.tar.gz:
@@ -300,14 +312,14 @@ uninstall:
 
 $(call MKESCAPE,$(BUILDDIR))/stage1.stamp: $(STAGE1_FILES) $(call MKESCAPE,$(BUILDDIR))/common-bios/stage2.bin.limlz
 	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))/decompressor-build'
-	cd '$(call SHESCAPE,$(SRCDIR))/stage1' && nasm decompressor.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -o '$(call SHESCAPE,$(BUILDDIR))/decompressor-build/decompressor.bin'
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1' && $(NASM) decompressor.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -o '$(call SHESCAPE,$(BUILDDIR))/decompressor-build/decompressor.bin'
 	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
-	cd '$(call SHESCAPE,$(SRCDIR))/stage1/hdd' && nasm bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-hdd.bin'
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1/hdd' && $(NASM) bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-hdd.bin'
 ifneq ($(BUILD_BIOS_CD),no)
-	cd '$(call SHESCAPE,$(SRCDIR))/stage1/cd'  && nasm bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-cd.bin'
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1/cd'  && $(NASM) bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-cd.bin'
 endif
 ifneq ($(BUILD_BIOS_PXE),no)
-	cd '$(call SHESCAPE,$(SRCDIR))/stage1/pxe' && nasm bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-pxe.bin'
+	cd '$(call SHESCAPE,$(SRCDIR))/stage1/pxe' && $(NASM) bootsect.asm -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG) -fbin -DBUILDDIR="'"'$(call NASMESCAPE,$(BUILDDIR))'"'" -o '$(call SHESCAPE,$(BINDIR))/limine-bios-pxe.bin'
 endif
 	cp '$(call SHESCAPE,$(BUILDDIR))/common-bios/limine-bios.sys' '$(call SHESCAPE,$(BINDIR))/'
 	touch '$(call SHESCAPE,$(BUILDDIR))/stage1.stamp'
@@ -316,12 +328,18 @@ endif
 limine-bios: common-bios
 	$(MAKE) '$(call SHESCAPE,$(BUILDDIR))/stage1.stamp'
 
+# make passes a SIGTERM on to the shell of the recipe, which then gets it
+# twice, and the second can cut its EXIT trap short, so the handler of the
+# signals removes the directory as well.
 $(call MKESCAPE,$(BINDIR))/limine-uefi-cd.bin: $(if $(BUILD_UEFI_IA32),$(call MKESCAPE,$(BUILDDIR))/common-uefi-ia32/BOOTIA32.EFI) $(if $(BUILD_UEFI_X86_64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-x86-64/BOOTX64.EFI) $(if $(BUILD_UEFI_AARCH64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-aarch64/BOOTAA64.EFI) $(if $(BUILD_UEFI_RISCV64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-riscv64/BOOTRISCV64.EFI) $(if $(BUILD_UEFI_LOONGARCH64),$(call MKESCAPE,$(BUILDDIR))/common-uefi-loongarch64/BOOTLOONGARCH64.EFI)
 ifneq ($(BUILD_UEFI_CD),no)
 	$(MKDIR_P) '$(call SHESCAPE,$(BINDIR))'
 	rm -f '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin'
 	TZ=UTC0; export TZ; \
-	LIMINE_UEFI_CD_TMP="$$(mktemp -d)"; \
+	LIMINE_UEFI_CD_TMP=; \
+		trap 'rm -rf "$$LIMINE_UEFI_CD_TMP"' EXIT; \
+		trap 'rm -rf "$$LIMINE_UEFI_CD_TMP"; exit 1' HUP INT TERM; \
+		LIMINE_UEFI_CD_TMP="$$(mktemp -d)" || exit 1; \
 		$(MKDIR_P) "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT; \
 		cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-aarch64/BOOTAA64.EFI' "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT/ 2>/dev/null; \
 		cp '$(call SHESCAPE,$(BUILDDIR))/common-uefi-riscv64/BOOTRISCV64.EFI' "$$LIMINE_UEFI_CD_TMP"/EFI/BOOT/ 2>/dev/null; \
@@ -333,8 +351,7 @@ ifneq ($(BUILD_UEFI_CD),no)
 		LIMINE_UEFI_CD_SECTORS="$$(( (($$LIMINE_UEFI_CD_SIZE + 1048575) / 1048576 + 1) * 2048 ))" && \
 		dd if=/dev/zero of='$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' bs=512 count="$$LIMINE_UEFI_CD_SECTORS" 2>/dev/null && \
 		mformat -i '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' -T "$$LIMINE_UEFI_CD_SECTORS" -h 64 -s 32 -N 12345678 :: && \
-		mcopy -D o -s -m -i '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' "$$LIMINE_UEFI_CD_TMP"/EFI :: && \
-		rm -rf "$$LIMINE_UEFI_CD_TMP"
+		mcopy -D o -s -m -i '$(call SHESCAPE,$(BINDIR))/limine-uefi-cd.bin' "$$LIMINE_UEFI_CD_TMP"/EFI ::
 endif
 
 .PHONY: limine-uefi-cd
@@ -414,6 +431,7 @@ dist:
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/flanterm/.git"
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/flanterm/.gitignore"
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/flanterm/.github"
+	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/autoconf-toolchain-helper/.git"
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/freestanding-c-hdrs/.git"
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/limine-protocol/.git"
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)/picoefi/.git"
@@ -443,13 +461,18 @@ dist:
 	cd '$(call SHESCAPE,$(BUILDDIR))' && rm "$(DIST_OUTPUT).tar"
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))'/"$(DIST_OUTPUT)"
 
+# Out of tree, configure makes man/man1 for limine.1, while in tree it holds
+# the source of the page too, and stays.
 .PHONY: distclean
 distclean: clean
-	rm -rf .cache compile_commands.json edk2-ovmf-bins config.log config.status GNUmakefile config.h man/man1/limine.1
+	rm -rf .cache compile_commands.json edk2-ovmf-bins edk2-ovmf-bins.tar.gz config.log config.status GNUmakefile config.h man/man1/limine.1
+	rmdir -p man/man1 2>/dev/null || :
 
+# Out of tree, make dist leaves its archives in the build directory.
 .PHONY: maintainer-clean
 maintainer-clean: distclean
-	cd '$(call SHESCAPE,$(SRCDIR))' && rm -rf flanterm stbi-hardened common/lib/stb_image.h pdgzip common/compress/pdgzip.c common/compress/pdgzip.h libfdt freestanding-c-hdrs freestanding-lgrt common/freestanding-lgrt.s2.c limine-protocol picoefi configure timestamps build-aux *'~' autom4te.cache aclocal.m4 *.tar*
+	cd '$(call SHESCAPE,$(SRCDIR))' && rm -rf flanterm stbi-hardened common/lib/stb_image.h pdgzip common/compress/pdgzip.c common/compress/pdgzip.h libfdt autoconf-toolchain-helper freestanding-c-hdrs freestanding-lgrt common/freestanding-lgrt.s2.c limine-protocol picoefi configure timestamps build-aux *'~' autom4te.cache aclocal.m4 *.tar*
+	rm -f *.tar*
 
 .PHONY: common-uefi-x86-64
 common-uefi-x86-64:
@@ -512,9 +535,12 @@ common-bios: $(call MKESCAPE,$(BUILDDIR))/tools-build/limlzpack
 common-bios-clean:
 	rm -rf '$(call SHESCAPE,$(BUILDDIR))/common-bios'
 
-$(call MKESCAPE,$(BUILDDIR))/tools-build/limlzpack: $(call MKESCAPE,$(SRCDIR))/tools/limlzpack.c $(addprefix $(call MKESCAPE,$(BUILDDIR))/tools-build/,CC_FOR_BUILD CFLAGS_FOR_BUILD)
+$(call MKESCAPE,$(BUILDDIR))/tools-build/limlzpack: $(call MKESCAPE,$(SRCDIR))/tools/limlzpack.c \
+    $(addprefix $(call MKESCAPE,$(BUILDDIR))/tools-build/, \
+    CC_FOR_BUILD CFLAGS_FOR_BUILD LDFLAGS_FOR_BUILD)
 	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))/tools-build'
-	$(CC_FOR_BUILD) $(CFLAGS_FOR_BUILD) -std=c99 -Wall -Wextra $(WERROR_FLAG) '$(call SHESCAPE,$<)' -o '$(call SHESCAPE,$@)'
+	$(CC_FOR_BUILD) $(CFLAGS_FOR_BUILD) -std=c99 -Wall -Wextra $(WERROR_FLAG) $(LDFLAGS_FOR_BUILD) \
+		'$(call SHESCAPE,$<)' -o '$(call SHESCAPE,$@)'
 
 .PHONY: decompressor-clean
 decompressor-clean:

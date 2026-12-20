@@ -46,6 +46,11 @@ clone_repo_commit() {
 
 if ! test -f version; then
     clone_repo_commit \
+        https://github.com/osdev0/autoconf-toolchain-helper.git \
+        autoconf-toolchain-helper \
+        d0a65abeb89a2ce91dbf3e7b5524341f5e5ccf13
+
+    clone_repo_commit \
         https://github.com/osdev0/freestanding-c-hdrs.git \
         freestanding-c-hdrs \
         72a1e0986226ffbeb950c0cce9ba2ffb48ed422d
@@ -71,7 +76,7 @@ if ! test -f version; then
     clone_repo_commit \
         https://github.com/PicoEFI/PicoEFI.git \
         picoefi \
-        9065da08260729e932531110a5a7fb90c0022aa9
+        f6cc6caa5a2c85939756a921fc6165a1559d7931
 
     # 3.1.2-1-g3e311fe
     clone_repo_commit \

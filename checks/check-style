@@ -2,8 +2,10 @@
 """Check code for the style rules of CONTRIBUTING.md that no older code breaks.
 
 These are `defined(X)` with no space before its parenthesis, include guards
-shaped after their headers' paths, and no `enum`s. The files git tracks in the
-work tree DIR are checked as they are on disk. The exit status is 1 when a
+shaped after their headers' paths, no `enum`s, `s0` for the RISC-V frame
+pointer, never `fp`, and in nasm sources, returns sized by prefixes rather than
+suffixes and no comparisons outside the preprocessor. The files git tracks in
+the work tree DIR are checked as they are on disk. The exit status is 1 when a
 file breaks a rule.
 """
 
@@ -25,6 +27,13 @@ COMMENT_OR_LITERAL = re.compile(
     r'//[^\n]*|/\*.*?(\*/|\Z)|"(\\.|[^"\\\n])*"?|\'(\\.|[^\'\\\n])*\'?', re.S)
 DEFINED_SPACE = re.compile(r'\bdefined\s+\(')
 ENUM = re.compile(r'\benum\b')
+RISCV_ASSEMBLY = re.compile(r'.*\.asm_(uefi_)?riscv64')
+RISCV_FP = re.compile(r'(?<![\w$.%])fp\b')
+CONDITIONAL = re.compile(r'\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)')
+NASM = re.compile(r'.*\.asm(_(bios_|uefi_)?(ia32|x86_64|x86))?')
+NASM_COMMENT_OR_LITERAL = re.compile(r";[^\n]*|'[^'\n]*'?|\"[^\"\n]*\"?|`(\\.|[^`\\\n])*`?")
+NASM_SIZED_RETURN = re.compile(r'\b(retf?[wdq])\b', re.I)
+NASM_COMPARISON = re.compile(r'(?<![<>=!])(<=?|>=?|==|!=|<>)(?![<>=])')
 PRAGMA_ONCE = re.compile(r'#\s*pragma\s+once\b')
 
 
@@ -40,6 +49,58 @@ def guard_name(path):
     root = next((r for r in INCLUDE_ROOTS if path.startswith(r + '/')), os.path.dirname(path))
     return '__'.join(re.sub(r'[^A-Za-z0-9]', '_', part).upper()
                      for part in os.path.relpath(path, root or '.').split('/'))
+
+
+def riscv_lines(code):
+    """The numbers of the lines of C code, from 0, that only RISC-V builds
+    compile, going by the conditionals around them that name __riscv."""
+    branches, lines = [], set()
+    for i, line in enumerate(code.split('\n')):
+        m = CONDITIONAL.match(line)
+        if m is None:
+            if any(branches):
+                lines.add(i)
+            continue
+        kind, condition = m.groups()
+        riscv = kind in ('if', 'ifdef', 'elif') and '__riscv' in condition and '!' not in condition
+        if kind in ('if', 'ifdef', 'ifndef'):
+            branches.append(riscv)
+        elif kind == 'endif':
+            branches = branches[:-1]
+        elif branches:
+            branches[-1] = riscv
+    return lines
+
+
+def check_riscv_fp(path, text, code, errors):
+    """Report fp naming the RISC-V frame pointer, in the code of an assembly
+    source, or in the literals of C code that only RISC-V builds compile."""
+    if RISCV_ASSEMBLY.fullmatch(path):
+        found = [m.start() for m in RISCV_FP.finditer(code)]
+    else:
+        lines = riscv_lines(code)
+        found = [m.start() for m in COMMENT_OR_LITERAL.finditer(text)
+                 if m.group().startswith('"') and text.count('\n', 0, m.start()) in lines
+                 and RISCV_FP.search(m.group())]
+    for at in found:
+        errors.append((path, text.count('\n', 0, at) + 1,
+                       '`fp`, where `s0` names the frame pointer, as GNU as before 2.32 '
+                       'does not know `fp`'))
+
+
+def check_nasm(path, text, errors):
+    """Report what nasm releases that Limine builds with do not take: returns
+    sized by suffixes, which nasm only knows from 2.14 on, and comparisons
+    outside the preprocessor, which it only takes from 2.15 on."""
+    code = NASM_COMMENT_OR_LITERAL.sub(lambda m: re.sub(r'[^\n]', ' ', m.group()), text)
+    for i, line in enumerate(code.split('\n')):
+        for m in NASM_SIZED_RETURN.finditer(line):
+            errors.append((path, i + 1, f'`{m.group(1)}`, a size suffix that nasm before 2.14 '
+                                        'does not know, where an `o16`, `o32`, or `o64` '
+                                        'prefix sizes a return'))
+        if not line.lstrip().startswith('%') and NASM_COMPARISON.search(line):
+            errors.append((path, i + 1, 'a comparison outside the preprocessor, which nasm '
+                                        'before 2.15 does not take'))
 
 
 def check_guard(path, text, code, errors):
@@ -71,6 +132,10 @@ def check_file(path, text):
                            'an `enum`, where macros and integers are used'))
     if HEADER.fullmatch(path):
         check_guard(path, text, code, errors)
+    if C_FILE.fullmatch(path) or RISCV_ASSEMBLY.fullmatch(path):
+        check_riscv_fp(path, text, code, errors)
+    if NASM.fullmatch(path):
+        check_nasm(path, text, errors)
     return errors
 
 
@@ -82,7 +147,8 @@ def read_tree(root):
     files = {}
     for name in names:
         path = os.path.join(root, name)
-        if (PREPROCESSED.fullmatch(name) or HEADER.fullmatch(name)) and os.path.isfile(path):
+        if ((PREPROCESSED.fullmatch(name) or HEADER.fullmatch(name) or NASM.fullmatch(name))
+                and os.path.isfile(path)):
             with open(path, 'rb') as f:
                 files[name] = f.read().decode('utf-8', 'replace')
     return files

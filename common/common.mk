@@ -37,6 +37,11 @@ $(call MKESCAPE,$(BUILDDIR))/libfdt/src/fdt_overlay.o: override CFLAGS_FOR_TARGE
 $(call MKESCAPE,$(BUILDDIR))/flanterm/src/flanterm_backends/fb.o: override CPPFLAGS_FOR_TARGET += \
     -DFLANTERM_FB_DISABLE_BUMP_ALLOC
 
+# PicoEFI's relocator runs before the relocations are applied, which the
+# stack protector's guard can be reached through.
+$(call MKESCAPE,$(BUILDDIR))/picoefi/src/%/reloc.o: override CFLAGS_FOR_TARGET += \
+    -fno-stack-protector
+
 override NASMFLAGS_FOR_TARGET += \
     -g \
     -Wall \
@@ -221,7 +226,7 @@ endif
 # reach it through the files depending on it.
 override VARS := CC_FOR_TARGET CFLAGS_FOR_TARGET CPPFLAGS_FOR_TARGET LD_FOR_TARGET LDFLAGS_FOR_TARGET OBJCOPY_FOR_TARGET
 ifneq ($(filter $(TARGET),bios uefi-x86-64 uefi-ia32),)
-    override VARS += NASMFLAGS_FOR_TARGET
+    override VARS += NASM NASMFLAGS_FOR_TARGET
 endif
 override VARSFILES = $(foreach v,$(1),$(call MKESCAPE,$(BUILDDIR))/$(v))
 $(foreach v,$(VARS),$(eval $(call VARSFILES,$(v)): override RECORD := $$($(v))))
@@ -243,7 +248,7 @@ ifneq ($(filter $(TARGET),bios uefi-x86-64 uefi-ia32),)
     override NASM_OBJ_REL := $(filter-out $(C_FILES:.c=.o) $(S_FILES:.S=.o),$(OBJ_REL))
 endif
 $(addprefix $(call MKESCAPE,$(BUILDDIR))/,$(filter-out $(NASM_OBJ_REL),$(OBJ_REL))): $(call VARSFILES,CC_FOR_TARGET CFLAGS_FOR_TARGET CPPFLAGS_FOR_TARGET)
-$(addprefix $(call MKESCAPE,$(BUILDDIR))/,$(NASM_OBJ_REL)): $(call VARSFILES,NASMFLAGS_FOR_TARGET)
+$(addprefix $(call MKESCAPE,$(BUILDDIR))/,$(NASM_OBJ_REL)): $(call VARSFILES,NASM NASMFLAGS_FOR_TARGET)
 
 ifeq ($(TARGET),bios)
 
@@ -283,16 +288,23 @@ $(call MKESCAPE,$(BUILDDIR))/linker_nos2map.ld: linker_bios.ld.in $(call VARSFIL
 	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))'
 	$(CC_FOR_TARGET) -x c -E -P -undef -DLINKER_NOMAP -DLINKER_NOS2MAP linker_bios.ld.in -o '$(call SHESCAPE,$(BUILDDIR))/linker_nos2map.ld'
 
+# The stages embed the build ID of a first link without debug information,
+# which holds the paths of the build, so that it does not change with them, and
+# the final link is given the same ID.
+override BIOS_BUILD_ID = \
+    --build-id=0x$$(od -A n -t x1 -j 16 -N 20 \
+        '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.bin' | tr -d ' \n')
+
 $(call MKESCAPE,$(BUILDDIR))/limine_nomap.elf: $(OBJ) linker_bios.ld.in $(call VARSFILES,LD_FOR_TARGET LDFLAGS_FOR_TARGET OBJCOPY_FOR_TARGET)
 	$(MAKE) -f common.mk '$(call SHESCAPE,$(BUILDDIR))/linker_nos2map.ld'
-	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL)))' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nos2map.ld' -o '$(call SHESCAPE,$@)'
+	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) --strip-debug '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL)))' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nos2map.ld' -o '$(call SHESCAPE,$@)'
 	$(OBJCOPY_FOR_TARGET) -O binary --only-section=.note.gnu.build-id '$(call SHESCAPE,$@)' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.bin'
 	cd '$(call SHESCAPE,$(BUILDDIR))' && \
 		$(OBJCOPY_FOR_TARGET) -I binary -B i386 -O elf32-i386 build-id.s2.bin build-id.s2.o
 	$(OBJCOPY_FOR_TARGET) -O binary --only-section=.note.gnu.build-id '$(call SHESCAPE,$@)' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.bin'
 	cd '$(call SHESCAPE,$(BUILDDIR))' && \
 		$(OBJCOPY_FOR_TARGET) -I binary -B i386 -O elf32-i386 build-id.s3.bin build-id.s3.o
-	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL)))' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.o' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.o' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nos2map.ld' -o '$(call SHESCAPE,$@)'
+	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) $(BIOS_BUILD_ID) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL)))' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.o' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.o' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nos2map.ld' -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/linker_nomap.ld: linker_bios.ld.in $(call VARSFILES,CC_FOR_TARGET)
 	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))'
@@ -300,14 +312,14 @@ $(call MKESCAPE,$(BUILDDIR))/linker_nomap.ld: linker_bios.ld.in $(call VARSFILES
 
 $(call MKESCAPE,$(BUILDDIR))/limine_nos3map.elf: $(OBJ) linker_bios.ld.in $(call MKESCAPE,$(BUILDDIR))/stage2.map.o $(call VARSFILES,LD_FOR_TARGET LDFLAGS_FOR_TARGET OBJCOPY_FOR_TARGET)
 	$(MAKE) -f common.mk '$(call SHESCAPE,$(BUILDDIR))/linker_nomap.ld'
-	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o))' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nomap.ld' -o '$(call SHESCAPE,$@)'
+	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) --strip-debug '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o))' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nomap.ld' -o '$(call SHESCAPE,$@)'
 	$(OBJCOPY_FOR_TARGET) -O binary --only-section=.note.gnu.build-id '$(call SHESCAPE,$@)' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.bin'
 	cd '$(call SHESCAPE,$(BUILDDIR))' && \
 		$(OBJCOPY_FOR_TARGET) -I binary -B i386 -O elf32-i386 build-id.s2.bin build-id.s2.o
 	$(OBJCOPY_FOR_TARGET) -O binary --only-section=.note.gnu.build-id '$(call SHESCAPE,$@)' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.bin'
 	cd '$(call SHESCAPE,$(BUILDDIR))' && \
 		$(OBJCOPY_FOR_TARGET) -I binary -B i386 -O elf32-i386 build-id.s3.bin build-id.s3.o
-	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o))' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.o' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.o' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nomap.ld' -o '$(call SHESCAPE,$@)'
+	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) $(BIOS_BUILD_ID) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o))' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.o' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.o' -T'$(call SHESCAPE,$(BUILDDIR))/linker_nomap.ld' -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/linker.ld: linker_bios.ld.in $(call VARSFILES,CC_FOR_TARGET)
 	$(MKDIR_P) '$(call SHESCAPE,$(BUILDDIR))'
@@ -315,14 +327,14 @@ $(call MKESCAPE,$(BUILDDIR))/linker.ld: linker_bios.ld.in $(call VARSFILES,CC_FO
 
 $(call MKESCAPE,$(BUILDDIR))/limine.elf: $(OBJ) linker_bios.ld.in $(call MKESCAPE,$(BUILDDIR))/stage2.map.o $(call MKESCAPE,$(BUILDDIR))/full.map.o $(call VARSFILES,LD_FOR_TARGET LDFLAGS_FOR_TARGET OBJCOPY_FOR_TARGET)
 	$(MAKE) -f common.mk '$(call SHESCAPE,$(BUILDDIR))/linker.ld'
-	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o full.map.o))' -T'$(call SHESCAPE,$(BUILDDIR))/linker.ld' -o '$(call SHESCAPE,$@)'
+	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) --strip-debug '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o full.map.o))' -T'$(call SHESCAPE,$(BUILDDIR))/linker.ld' -o '$(call SHESCAPE,$@)'
 	$(OBJCOPY_FOR_TARGET) -O binary --only-section=.note.gnu.build-id '$(call SHESCAPE,$@)' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.bin'
 	cd '$(call SHESCAPE,$(BUILDDIR))' && \
 		$(OBJCOPY_FOR_TARGET) -I binary -B i386 -O elf32-i386 build-id.s2.bin build-id.s2.o
 	$(OBJCOPY_FOR_TARGET) -O binary --only-section=.note.gnu.build-id '$(call SHESCAPE,$@)' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.bin'
 	cd '$(call SHESCAPE,$(BUILDDIR))' && \
 		$(OBJCOPY_FOR_TARGET) -I binary -B i386 -O elf32-i386 build-id.s3.bin build-id.s3.o
-	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o full.map.o))' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.o' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.o' -T'$(call SHESCAPE,$(BUILDDIR))/linker.ld' -o '$(call SHESCAPE,$@)'
+	$(LD_FOR_TARGET) $(LDFLAGS_FOR_TARGET) $(BIOS_BUILD_ID) '$(call OBJESCAPE,$(addprefix $(BUILDDIR)/,$(OBJ_REL) stage2.map.o full.map.o))' '$(call SHESCAPE,$(BUILDDIR))/build-id.s2.o' '$(call SHESCAPE,$(BUILDDIR))/build-id.s3.o' -T'$(call SHESCAPE,$(BUILDDIR))/linker.ld' -o '$(call SHESCAPE,$@)'
 
 endif
 
@@ -516,29 +528,29 @@ $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.S
 ifeq ($(TARGET),bios)
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_ia32
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_bios_ia32
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_x86
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 endif
 
 ifeq ($(TARGET),uefi-x86-64)
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_x86_64
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_uefi_x86_64
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_x86
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 endif
 
 ifeq ($(TARGET),uefi-aarch64)
@@ -574,13 +586,13 @@ endif
 ifeq ($(TARGET),uefi-ia32)
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_ia32
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_uefi_ia32
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 
 $(call MKESCAPE,$(BUILDDIR))/%.o: ../%.asm_x86
 	$(MKDIR_P) "$$(dirname '$(call SHESCAPE,$@)')"
-	nasm '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
+	$(NASM) '$(call SHESCAPE,$<)' $(NASMFLAGS_FOR_TARGET) -o '$(call SHESCAPE,$@)'
 endif

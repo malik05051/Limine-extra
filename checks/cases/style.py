@@ -34,7 +34,26 @@ FOLLOW = {
                                        '#define LIB__MACROS_AARCH64_ASM_H\n\n'
                                        '.macro NOTHING\n.endm\n\n#endif\n',
     'common/nasm.asm_x86': '; As defined (by the spec).\n',
-    'docs/NOTES.md': 'An enum is defined (here).\n'
+    'docs/NOTES.md': 'An enum is defined (here).\n',
+    'common/frames.c': '#if defined(__riscv)\n'
+                       'const char *a = "mv s0, zero"; // Not fp.\n'
+                       '#elif defined(__loongarch64)\n'
+                       'const char *b = "move $fp, $zero";\n'
+                       '#elif !defined(__riscv)\n'
+                       'const char *c = "fp";\n'
+                       '#endif\n'
+                       'const char *d = "fp";\n'
+                       'int fp;\n',
+    'common/frames.asm_riscv64': '        mv      s0, zero // Not fp.\n',
+    'common/frames.asm_aarch64': '        mov     fp, xzr\n',
+    'common/returns.asm_x86_64': 'bits 64\n'
+                                 '    o64 retf ; Not retfq.\n'
+                                 '    iretq\n'
+                                 '    ret\n'
+                                 '%if A > B\n'
+                                 '%endif\n'
+                                 '    mov eax, (1 << 2) >> 1\n'
+                                 '    db "a > b", `retq`\n'
 }
 
 # Files that break a rule, and the report each is expected to get.
@@ -72,7 +91,19 @@ BREAK = {
                                'common/lib/named_end.h:4: the include guard does not end with '
                                'a bare `#endif`'),
     'test/test.h': ('#ifndef TEST__TEST_H\n#define TEST__TEST_H\n\n#endif\n',
-                    'test/test.h: the include guard is not `#ifndef TEST_H`')
+                    'test/test.h: the include guard is not `#ifndef TEST_H`'),
+    'common/frame.asm_uefi_riscv64': ('        mv      fp, zero\n',
+                                      'common/frame.asm_uefi_riscv64:1: `fp`'),
+    'common/frame.c': ('#if defined(__x86_64__)\n#elif defined(__riscv)\n'
+                       '#if 1\n#endif\n'
+                       'void frame(void) {\n    asm volatile ("mv fp, zero");\n}\n#endif\n',
+                       'common/frame.c:6: `fp`'),
+    'common/far.asm_uefi_ia32': ('bits 32\n    push 0x10\n    retfd\n',
+                                 'common/far.asm_uefi_ia32:3: `retfd`'),
+    'stage1/near.asm': ('bits 64\nstart:\n    RETQ ; The same.\n',
+                        'stage1/near.asm:3: `RETQ`'),
+    'stage1/fits.asm': ('times -(size > 512) db 0\n',
+                        'stage1/fits.asm:1: a comparison outside the preprocessor')
 }
 
 

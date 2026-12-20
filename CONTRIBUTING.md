@@ -8,31 +8,28 @@ read it carefully before submitting contributions.
 
 AI-assisted contributions are allowed, subject to the following:
 
-- **A human must be in the loop at all times.** AI tools may assist, but a
-  human contributor must drive the work, review and understand every generated
-  change, and take full responsibility for it. Do not submit code you have not
-  read and understood.
-- **The assistance must be disclosed, in exactly this form.** Every commit
-  produced with material AI help *must* carry this trailer, one for each model
-  used, among the trailers that end its message:
+- **A human must be in the loop at all times.** AI tools may assist and write
+  the code, but a human contributor must drive the work and take full
+  responsibility for it.
+- **AI assistance must be disclosed when asked about.** A contributor directly
+  asked about the AI assistance behind a contribution must disclose it.
+- **No AI trailers.** Do not add a trailer that credits, names, or links to an
+  AI assistant, such as `Assisted-by:`, a `Co-authored-by:` naming one, or a
+  `Session:` linking to its session, nor any other trailer that an AI tool,
+  or the instructions it runs under, adds by itself. Nor add a "Generated
+  with" line, or any other credit for an AI assistant.
 
-  ```
-  Assisted-by: AGENT_NAME:MODEL_VERSION
-  ```
+## Reviewable submissions
 
-  `AGENT_NAME` is the AI tool or harness, as it names itself (e.g. `Claude`,
-  `Codex`, `Antigravity`). `MODEL_VERSION` is the model's exact identifier, as
-  its provider names it, all lowercase, including any numeric, snapshot, or
-  version suffix (e.g. `claude-opus-5-5`, `gpt-6-astra`, `gemini-4-argon`).
-  Do not shorten it to the model family (e.g. `claude-opus`), and do not add
-  anything that is not part of it, such as a reasoning effort (e.g. `-high`)
-  or a context size (e.g. `[1m]`). A commit missing the trailer, or carrying
-  it in any other form, is not merged.
-- Do not add `Co-authored-by:` trailers, "Generated with" lines, or any other
-  credit for the AI assistant. The `Assisted-by:` trailer already serves that
-  purpose.
+Submissions must be reviewable, whether a person or a tool wrote them.
 
-Unreviewed, bulk, or fully-automated submissions are not accepted.
+- Completely unreviewed and/or fully-automated submissions are not accepted.
+- Nor are major features, or other changes of many, many lines, in a form
+  that is practically unreviewable. Split such work into separate, digestible
+  pull requests, each targeting one part of it (preferred), or, at the very
+  least, into such separate commits within a single pull request (discouraged,
+  but not banned). Commits that mix it all together are rejected, even where
+  the whole is technically one logical change.
 
 ## C standard
 
@@ -314,6 +311,12 @@ the following.
 
 - On x86, every instruction that has an operand size takes its size suffix
   (i.e. `movq`, `outb`), in `asm` and in assembly sources alike.
+- On RISC-V, the frame pointer is `s0`, never `fp`, which GNU as only knows
+  from 2.32 on, in `asm` and in assembly sources alike.
+- NASM sources size a return with an `o16`, `o32`, or `o64` prefix, never a
+  suffix (i.e. `o64 retf`, not `retfq`), as nasm only knows the suffixes from
+  2.14 on, and compare nothing outside the preprocessor, as nasm only takes
+  comparisons there from 2.15 on.
 - GNU assembler sources are run through the C preprocessor and comment with
   `//` and `/* */`. Labels and directives start at column 0, and instructions
   are indented 4 spaces, all in lowercase. Alignment uses `.balign` or
@@ -327,8 +330,9 @@ and integer suffixes.
 New or modified code follows the rules regardless.
 
 The checks hold all code to the rules that no older code breaks: `defined(X)`,
-include guards, and no `enum`s. `checks/check-style` checks just these, without
-building anything.
+include guards, no `enum`s, `s0` on RISC-V, and the returns and comparisons of
+NASM sources. `checks/check-style` checks just these, without building
+anything.
 
 ### Final style remarks
 
@@ -341,6 +345,11 @@ Any new code, or any other addition or change to Limine, must come with tests
 for it in the same commit, added to the test suite (the checks in `checks/`,
 run by `make check`), unless there is an extremely good justification for them
 not to exist. CI runs the checks on every push and pull request.
+
+The checks are for Limine and its host tools working as they should, not for
+how they are built: the build system (`configure`, the makefiles, and the
+scripts that the build runs) and the like have no checks, and changes to them
+come without any.
 
 ## Commit conventions
 
@@ -356,17 +365,14 @@ CI checks the commits of each pull request against these rules with
 `--message-file FILE` a message not yet committed.
 
 - One logical change per commit. No "and" commits - split unrelated changes
-  apart.
+  apart. A massive change is split too, as "Reviewable submissions" says.
 - A commit message is exactly this, the body and the blank line before it left
-  out unless one is earned (see below), and the trailer present on any commit
-  made with AI help (see AI-assisted contributions):
+  out unless one is earned (see below):
 
   ```
   <area>: <Summary>
 
   <body, of at most 3 lines>
-
-  Assisted-by: AGENT_NAME:MODEL_VERSION
   ```
 
 - `<area>` names what the change is about, all lowercase but for a file name

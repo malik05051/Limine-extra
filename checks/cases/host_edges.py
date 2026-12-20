@@ -1,5 +1,7 @@
 import os
+import shutil
 import struct
+import subprocess
 import uuid
 import zlib
 
@@ -110,11 +112,26 @@ def host_cli_edges(t):
     """Each command's --help, and the arguments each refuses."""
     code, out, err = limine(t)
     t.check(code != 0 and out.startswith('usage: '), f'no command: usage: {out!r}')
+    for extra in ('--bogus', 'extra'):
+        code, out, err = limine(t, '--print-datadir', extra)
+        t.check(code != 0 and out.startswith('usage: '), f'--print-datadir {extra}: {out!r}')
     code, out, err = limine(t, 'frobnicate')
     t.check(code != 0 and out.startswith('usage: '), f'an unknown command: usage: {out!r}')
     for args in (('help',), ('-h',)):
         code, out, err = limine(t, *args)
         t.check(code == 0 and 'Commands: ' in out, f'{args}: usage: {out!r}')
+    if os.path.exists('/dev/full'):
+        with open('/dev/full', 'wb') as full:
+            for args in (('version',), ('version', '--version-only'), ('--print-datadir',)):
+                res = subprocess.run([t.env.bin('limine'), *args], stdout=full, stderr=subprocess.PIPE)
+                t.check(res.returncode != 0, f'{args}: output failed')
+            stdbuf = shutil.which('stdbuf')
+            if stdbuf is not None:
+                # With no buffering, puts can fail even when fflush succeeds.
+                cmd = [stdbuf, '-o0', t.env.bin('limine'), 'version', '--version-only']
+                res = subprocess.run(cmd, stdout=full, stderr=subprocess.PIPE)
+                t.check(res.returncode != 0 and b'Could not write to stdout' in res.stderr,
+                        f'[intent] unbuffered output: exit {res.returncode}, {res.stderr!r}')
     code, out, err = limine(t, 'version', '--version-only')
     t.check(code == 0 and out.count('\n') == 1 and not out.startswith('Limine'), f'--version-only: {out!r}')
     for args, ok in ((('version', '--help'), True), (('version', '-h'), True), (('version', '--bogus'), False)):
@@ -295,6 +312,53 @@ def host_mbr_checks(t):
     if os.path.exists('/dev/full'):
         code, out, err = install(t, '/dev/full', '--force')
         t.check(code != 0 and 'Install failed, undoing work...' in err, f'a disk that takes no writes: {err!r}')
+
+
+def bios_only_iso(t, name):
+    """A hybrid ISO made without an EFI boot image, before bios-install: no
+    GPT, only xorriso's MBR entry over the image."""
+    files = ('limine-bios.sys', 'limine-bios-cd.bin')
+    t.skip_unless_built(*files)
+    tree = Tree()
+    for f in files:
+        tree.add('/boot/' + f, HostFile(t.env.bin(f)))
+    path = t.path(name)
+    Iso(tree, bios_boot='/boot/limine-bios-cd.bin').build(path, t.workdir)
+    return path
+
+
+@check(ports=['bios'], tags=['host', 'iso'])
+def host_mbr_checks_iso(t):
+    """On an ISO 9660 image, a partition starting below sector 63 but running
+    past the image's 32KiB system area, which holds no file [spec: ECMA-119
+    6th edition 7.2.1], is let be, as xorriso writes one from sector 1 without
+    a GPT. One ending inside the system area is refused, as is the same
+    partition where there is no ISO 9660 image [intent]."""
+    pristine = read(bios_only_iso(t, 'base.iso'))
+    start, count = struct.unpack_from('<II', pristine, 446 + 8)
+    t.require(pristine[446 + 4] != 0 and start < 63 and (start + count) * 512 > 32768,
+              f'xorriso wrote an entry from sector {start} past the system area: {count} sectors')
+
+    path = write(t, 'iso.img', pristine)
+    code, out, err = install(t, path)
+    data = read(path)
+    t.expect_eq(code, 0, f'installed: {err}')
+    t.expect_eq(data[446:510], pristine[446:510], 'partition table kept')
+    t.check(data[32768:] == pristine[32768:], 'the image past its system area untouched')
+
+    inside = bytearray(pristine)
+    struct.pack_into('<I', inside, 446 + 12, 63 - start)
+    path = write(t, 'inside.img', inside)
+    code, out, err = install(t, path)
+    t.check(code != 0 and "A partition's start sector is less than 63" in err and read(path) == inside,
+            f'a partition ending inside the system area: refused: {err!r}')
+
+    no_iso = bytearray(pristine)
+    no_iso[32768 + 1:32768 + 6] = b'\0' * 5
+    path = write(t, 'no-iso.img', no_iso)
+    code, out, err = install(t, path)
+    t.check(code != 0 and "A partition's start sector is less than 63" in err and read(path) == no_iso,
+            f'the same partition with no ISO 9660 image: refused: {err!r}')
 
 
 @check(ports=['bios'], tags=['host'])

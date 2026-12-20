@@ -261,7 +261,7 @@ static inline void sync_icache_range(uintptr_t start, uintptr_t end) {
 
 static inline uint64_t rdtsc(void) {
     uint64_t v;
-    asm volatile ("mrs %0, cntpct_el0" : "=r" (v));
+    asm volatile ("mrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
 
@@ -305,6 +305,10 @@ static inline bool is_icache_pipt(void) {
 
 // Clean D-Cache to Point of Coherency
 static inline void clean_dcache_poc(uintptr_t start, uintptr_t end) {
+    if (start >= end) {
+        return;
+    }
+
     size_t dsz = dcache_line_size();
 
     uintptr_t addr = start & ~(dsz - 1);
@@ -313,26 +317,39 @@ static inline void clean_dcache_poc(uintptr_t start, uintptr_t end) {
         addr += dsz;
     }
 
-    asm volatile ("dsb sy\n\tisb");
+    asm volatile (
+        "dsb sy\n\t"
+        "isb"
+        :
+        :
+        : "memory"
+    );
 }
 
 // Invalidate I-Cache to Point of Unification
 static inline void inval_icache_pou(uintptr_t start, uintptr_t end) {
-    if (!is_icache_pipt()) {
-        asm volatile ("ic ialluis" ::: "memory");
-        asm volatile ("dsb sy\n\tisb");
+    if (start >= end) {
         return;
     }
 
-    size_t isz = icache_line_size();
-
-    uintptr_t addr = start & ~(isz - 1);
-    while (addr < end) {
-        asm volatile ("ic ivau, %0" :: "r"(addr) : "memory");
-        addr += isz;
+    if (is_icache_pipt()) {
+        size_t isz = icache_line_size();
+        uintptr_t addr = start & ~(isz - 1);
+        while (addr < end) {
+            asm volatile ("ic ivau, %0" :: "r"(addr) : "memory");
+            addr += isz;
+        }
+    } else {
+        asm volatile ("ic ialluis" ::: "memory");
     }
 
-    asm volatile ("dsb sy\n\tisb");
+    asm volatile (
+        "dsb sy\n\t"
+        "isb"
+        :
+        :
+        : "memory"
+    );
 }
 
 static inline int current_el(void) {
@@ -586,8 +603,8 @@ static inline bool rdtsc_deadline_expired(uint64_t deadline) {
 
 static inline void stall(uint64_t us) {
     uint64_t ticks = (tsc_freq * us + 999999) / 1000000;
-    uint64_t next_stop = rdtsc() + ticks;
-    while (rdtsc() < next_stop);
+    uint64_t start = rdtsc();
+    while (rdtsc() - start < ticks) {}
 }
 
 static inline const char *current_arch(void) {
