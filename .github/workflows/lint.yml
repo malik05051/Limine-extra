@@ -36,5 +36,5 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=origin/trunk
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=origin/v12.x
           make lint LINT_SINCE="$(git merge-base "$BASE" HEAD)"
