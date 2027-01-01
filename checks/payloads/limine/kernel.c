@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdalign.h>
 #include <limine.h>
 #include "common.h"
 #include "state.h"
@@ -104,9 +105,11 @@ REQ static volatile struct limine_memmap_request memmap_request = {
     .id = LIMINE_MEMMAP_REQUEST_ID, .revision = 0, .response = NULL
 };
 
+#if !defined(TEST_NO_EXECUTABLE_FILE_REQUEST)
 REQ static volatile struct limine_executable_file_request executable_file_request = {
     .id = LIMINE_EXECUTABLE_FILE_REQUEST_ID, .revision = 0, .response = NULL
 };
+#endif
 
 #if TEST_INTERNAL_MODULES == 1
 static struct limine_internal_module im_required = {
@@ -307,8 +310,7 @@ __attribute__((noreturn)) void halt(void) {
 
 // The executable image's own extent, from the linker script. Its ELF header,
 // which the linker places at its start, begins the text segment too.
-extern char __ehdr_start[], executable_end[];
-extern char text_end[], rodata_start[], rodata_end[], data_start[], data_end[];
+extern char __ehdr_start[], text_end[], rodata_start[], rodata_end[], data_start[], data_end[];
 
 __attribute__((unused)) static const char *memmap_type_name(uint64_t type) {
     static const char *names[] = {
@@ -505,6 +507,56 @@ __attribute__((unused)) static void check_memmap(void) {
 #endif
 }
 
+#if !TEST_MINIMAL
+struct mapping {
+    bool contiguous;
+    bool perms;
+    bool cache;
+};
+
+// With gold, linker script symbols in data are not relocated, so take them as
+// arguments.
+static void check_segment(
+    const char *name,
+    char *start,
+    char *end,
+    bool writable,
+    bool executable,
+    struct mapping *mapping
+) {
+    struct limine_executable_address_response *r = executable_address_request.response;
+    uint64_t va = (uint64_t)(uintptr_t)start & ~(uint64_t)0xfff;
+    for (; va < (uint64_t)(uintptr_t)end; va += 4096) {
+        struct pt_walk w;
+        if (!arch_walk(va, &w)) {
+            mapping->contiguous = false;
+            kprintf("C FAIL executable.mapped: %s page %lx not mapped\n", name, va);
+            continue;
+        }
+        if (w.phys != va - r->virtual_base + r->physical_base) {
+            mapping->contiguous = false;
+            kprintf("C FAIL executable.offset: %s page %lx -> %lx\n", name, va, w.phys);
+        }
+        if (w.writable != writable || (arch_has_nx() && w.executable != executable)) {
+            mapping->perms = false;
+            kprintf(
+                "C FAIL executable.permissions: %s page %lx w=%d x=%d\n",
+                name, va, w.writable, w.executable
+            );
+        }
+        if (w.cache != arch_cache_normal()) {
+            mapping->cache = false;
+            kprintf("C FAIL executable.cache: %s page %lx cache=%d\n", name, va, w.cache);
+        }
+    }
+}
+#endif
+
+#if defined(TEST_ALIGNED_DATA)
+// No other object is as aligned.
+static alignas(TEST_ALIGNED_DATA) volatile uint8_t aligned_data = 1;
+#endif
+
 __attribute__((unused)) static void check_kernel_mapping(void) {
 #if !TEST_MINIMAL
     struct limine_executable_address_response *r = executable_address_request.response;
@@ -515,6 +567,9 @@ __attribute__((unused)) static void check_kernel_mapping(void) {
     check_resp_ptr("executable_address.response_ptr", r, sizeof(*r));
     fact("executable_address.physical_base", "%lx", r->physical_base);
     fact("executable_address.virtual_base", "%lx", r->virtual_base);
+#if defined(TEST_ALIGNED_DATA)
+    fact("aligned_data", "%lx", (uint64_t)(uintptr_t)&aligned_data);
+#endif
     check(r->virtual_base == (uint64_t)(uintptr_t)__ehdr_start,
           "executable_address.virtual_base_matches", "virtual base %lx, image starts at %p",
           r->virtual_base, __ehdr_start);
@@ -526,48 +581,22 @@ __attribute__((unused)) static void check_kernel_mapping(void) {
         return;
     }
     if (memmap != NULL) {
-        check(range_of_type(r->physical_base, (uint64_t)(executable_end - __ehdr_start),
-                            LIMINE_MEMMAP_EXECUTABLE_AND_MODULES),
-              "executable_address.memmap_type", "image is not in executable_and_modules memory");
+        bool type_ok = range_of_type(
+            r->physical_base, (uint64_t)(data_end - __ehdr_start),
+            LIMINE_MEMMAP_EXECUTABLE_AND_MODULES
+        );
+        check(
+            type_ok, "executable_address.memmap_type",
+            "image is not in executable_and_modules memory"
+        );
     }
-    // Every page of every segment, at its own offset, with its own permissions.
-    struct {
-        const char *name;
-        char *start, *end;
-        bool w, x;
-    } segs[] = {
-        { "text", __ehdr_start, text_end, false, true },
-        { "rodata", rodata_start, rodata_end, false, false },
-        { "data", data_start, data_end, true, false },
-    };
-    bool contiguous = true, perms = true, cache = true;
-    for (size_t s = 0; s < sizeof(segs) / sizeof(segs[0]); s++) {
-        uint64_t va = (uint64_t)(uintptr_t)segs[s].start & ~(uint64_t)0xfff;
-        for (; va < (uint64_t)(uintptr_t)segs[s].end; va += 4096) {
-            struct pt_walk w;
-            if (!arch_walk(va, &w)) {
-                contiguous = false;
-                kprintf("C FAIL executable.mapped: %s page %lx not mapped\n", segs[s].name, va);
-                continue;
-            }
-            if (w.phys != va - r->virtual_base + r->physical_base) {
-                contiguous = false;
-                kprintf("C FAIL executable.offset: %s page %lx -> %lx\n", segs[s].name, va, w.phys);
-            }
-            if (w.writable != segs[s].w || (arch_has_nx() && w.executable != segs[s].x)) {
-                perms = false;
-                kprintf("C FAIL executable.permissions: %s page %lx w=%d x=%d\n", segs[s].name, va,
-                        w.writable, w.executable);
-            }
-            if (w.cache != arch_cache_normal()) {
-                cache = false;
-                kprintf("C FAIL executable.cache: %s page %lx cache=%d\n", segs[s].name, va, w.cache);
-            }
-        }
-    }
-    check(contiguous, "executable.uniform_offset", "see above");
-    check(perms, "executable.segment_permissions", "see above");
-    check(cache, "executable.caching", "see above");
+    struct mapping mapping = { true, true, true };
+    check_segment("text", __ehdr_start, text_end, false, true, &mapping);
+    check_segment("rodata", rodata_start, rodata_end, false, false, &mapping);
+    check_segment("data", data_start, data_end, true, false, &mapping);
+    check(mapping.contiguous, "executable.uniform_offset", "see above");
+    check(mapping.perms, "executable.segment_permissions", "see above");
+    check(mapping.cache, "executable.caching", "see above");
 #endif
 }
 
@@ -649,6 +678,15 @@ __attribute__((unused)) static void check_hhdm_mappings(void) {
     fact("hhdm.unmapped_samples", "%u", unmapped_checked);
     check(ok, "hhdm.mappings", "see above");
 
+#if defined(__x86_64__)
+    // Revisions before 3 always map this page. No large one may span the fixed
+    // MTRRs (Intel SDM 325462-093 Vol. 3A, 14.11.9).
+    struct pt_walk low;
+    if (arch_walk(hhdm_offset + 0x1000, &low)) {
+        check(low.page_size == 4096, "hhdm.low_page", "a page of %lx bytes", low.page_size);
+    }
+#endif
+
     // Base revision 0 alone keeps an identity map.
     struct pt_walk w;
     uint64_t probe = 0;
@@ -717,7 +755,11 @@ __attribute__((unused)) static void check_stack(void) {
 static volatile uint32_t aps_in;
 
 void ap_main(struct limine_mp_info *info) {
+#if defined(__x86_64__)
     arch_ap_hook((unsigned)info->extra_argument);
+#else
+    (void)info;
+#endif
     __atomic_fetch_add(&aps_in, 1, __ATOMIC_SEQ_CST);
     halt();
 }
@@ -761,6 +803,7 @@ static void check_framebuffers(void) {
             check_resp_ptr("framebuffer.edid_ptr", fb->edid, fb->edid_size);
             fact("framebuffer.edid_hash", "%016lx", fnv1a(fb->edid, fb->edid_size));
             const uint8_t *edid = fb->edid;
+            fact("framebuffer.edid_extensions", "%u", (unsigned int)edid[126]);
             static const uint8_t edid_magic[8] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
             check(fb->edid_size >= 128 && memcmp(edid, edid_magic, 8) == 0, "framebuffer.edid_header",
                   "bad EDID header");
@@ -1061,7 +1104,9 @@ static void check_dtb(void) {
     if (!fdt_magic_ok(dtb)) {
         return;
     }
+#if defined(__riscv)
     arch_dtb(dtb);
+#endif
     fact("dtb.memory_nodes", "%d", fdt_count_root_nodes(dtb, "memory"));
     check(fdt_count_root_nodes(dtb, "memory") == 0, "dtb.no_memory_nodes", "memory nodes remain");
     int len;
@@ -1091,17 +1136,27 @@ static void check_misc_features(void) {
         fact_str("cmdline", cl->cmdline);
     }
 
+#if !defined(TEST_NO_EXECUTABLE_FILE_REQUEST)
     struct limine_executable_file_response *ef = executable_file_request.response;
     fact("executable_file.response", "%d", ef != NULL);
     if (ef != NULL) {
         check_resp_ptr("executable_file.response_ptr", ef, sizeof(*ef));
         report_file("executable_file", ef->executable_file);
+        if (have_hhdm && memmap != NULL) {
+            uint64_t phys = (uint64_t)(uintptr_t)ef->executable_file->address - hhdm_offset;
+            bool type_ok = range_of_type(
+                phys, ef->executable_file->size, LIMINE_MEMMAP_EXECUTABLE_AND_MODULES
+            );
+            const char *type = memmap_type_name(region_type(phys));
+            check(type_ok, "executable_file.memmap", "in %s memory", type);
+        }
         if (cl != NULL) {
             check(cl->cmdline == ef->executable_file->string, "cmdline.same_memory",
                   "cmdline %p, executable_file string %p", cl->cmdline,
                   ef->executable_file->string);
         }
     }
+#endif
 
 #if !TEST_REQUEST_OUTSIDE_MARKERS
     struct limine_firmware_type_response *ft = firmware_type_request.response;
@@ -1304,7 +1359,9 @@ static void check_mp(void) {
     check(bsp_entries == 1, "mp.bsp_listed", "BSP listed %d times", bsp_entries);
 
     // Release every AP and see each come up in the state the protocol promises.
+#if defined(__x86_64__)
     arch_prepare_aps();
+#endif
     for (uint64_t i = 0; i < r->cpu_count && slot < MAX_APS; i++) {
         struct limine_mp_info *info = r->cpus[i];
 #if defined(__x86_64__)
@@ -1374,7 +1431,9 @@ static void report_base_revision(void) {
 }
 
 void kmain(void) {
+#if !defined(__x86_64__)
     arch_init_output();
+#endif
     kprintf("\nB LIMINE-TEST variant=%s arch=%s\n", TEST_VARIANT, arch_name());
     fact("entry", "%s", entry_id == ENTRY_REQUEST ? "request" : entry_id == ENTRY_ELF ? "elf" : "unknown");
     report_base_revision();
@@ -1432,13 +1491,19 @@ void kmain(void) {
     check_stack();
     check_misc_features();
     check_modules();
+#if defined(__x86_64__) || defined(__aarch64__)
     uint64_t rsdp_phys = check_firmware_tables();
+#else
+    (void)check_firmware_tables();
+#endif
     check_flanterm();
     check_framebuffers();
     check_tpm();
     check_mp();
+#if defined(__x86_64__) || defined(__aarch64__)
     arch_check_late(base_rev, rsdp_phys);
-#else
+#endif
+#elif defined(__x86_64__) || defined(__aarch64__)
     arch_check_late(base_rev, 0);
 #endif
 

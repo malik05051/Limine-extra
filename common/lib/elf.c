@@ -793,7 +793,9 @@ static bool elf64_apply_relocations(const struct elf64_reloc_state *st, uint8_t 
                     if (s->st_name >= strtab_size) {
                         panic(true, "elf: Symbol name offset out of bounds");
                     }
-                    panic(true, "elf: Unresolved symbol \"%S\"", elf + strtab_offset + s->st_name, (size_t)(strtab_size - s->st_name));
+                    const char *name = (const char *)elf + strtab_offset + s->st_name;
+                    size_t name_length = strnlen(name, strtab_size - s->st_name);
+                    panic(true, "elf: Unresolved symbol \"%S\"", name, name_length);
                 }
                 uint64_t value = s->st_value;
                 if (s->st_shndx != SHN_ABS) {
@@ -841,7 +843,9 @@ static bool elf64_apply_relocations(const struct elf64_reloc_state *st, uint8_t 
                     if (s->st_name >= strtab_size) {
                         panic(true, "elf: Symbol name offset out of bounds");
                     }
-                    panic(true, "elf: Unresolved symbol \"%S\"", elf + strtab_offset + s->st_name, (size_t)(strtab_size - s->st_name));
+                    const char *name = (const char *)elf + strtab_offset + s->st_name;
+                    size_t name_length = strnlen(name, strtab_size - s->st_name);
+                    panic(true, "elf: Unresolved symbol \"%S\"", name, name_length);
                 }
                 uint64_t value = s->st_value;
                 if (s->st_shndx != SHN_ABS) {
@@ -1175,13 +1179,22 @@ bool elf64_load(uint8_t *elf, size_t file_size, uint64_t *entry_point, uint64_t 
     // Precedes the slide, which is derived from min_vaddr and must agree.
     min_vaddr = ALIGN_DOWN(min_vaddr, 4096);
 
+    // Only a slide by a multiple of max_align keeps every segment as aligned
+    // as it asks to be, in physical memory as well.
+    uint64_t misalignment = min_vaddr % max_align;
+    uint64_t higher_half_slide = FIXED_HIGHER_HALF_OFFSET_64 - (min_vaddr - misalignment);
+
     if (lower_to_higher) {
-        slide = FIXED_HIGHER_HALF_OFFSET_64 - min_vaddr;
+        slide = higher_half_slide;
     }
 
     image_size = max_vaddr - min_vaddr;
 
-    *physical_base = (uintptr_t)ext_mem_alloc_type_aligned(image_size, alloc_type, max_align);
+    uint64_t alloc_size = CHECKED_ADD(
+        image_size, misalignment, panic(true, "elf: Image size overflow")
+    );
+    void *alloc = ext_mem_alloc_type_aligned(alloc_size, alloc_type, max_align);
+    *physical_base = (uintptr_t)alloc + misalignment;
     *virtual_base = min_vaddr;
 
     if (_image_size) {
@@ -1190,7 +1203,7 @@ bool elf64_load(uint8_t *elf, size_t file_size, uint64_t *entry_point, uint64_t 
 
 again:
     if (is_reloc && *is_reloc && kaslr) {
-        slide = (safe_rand32() & ~(max_align - 1)) + (lower_to_higher ? FIXED_HIGHER_HALF_OFFSET_64 - min_vaddr : 0);
+        slide = (safe_rand32() & ~(max_align - 1)) + (lower_to_higher ? higher_half_slide : 0);
 
         if (*virtual_base + slide + image_size < 0xffffffff80000000 /* this comparison relies on overflow */) {
             if (++try_count == max_simulated_tries) {
@@ -1228,14 +1241,9 @@ again:
 
         uint64_t load_addr = *physical_base + (phdr->p_vaddr - *virtual_base);
 
-        uint64_t this_top = CHECKED_ADD(load_addr, phdr->p_memsz,
-            panic(true, "elf: load_addr + p_memsz overflow"));
-
-        uint64_t mem_base, mem_size;
-
-        uint64_t align = phdr->p_align <= 1 ? 1 : phdr->p_align;
-        mem_base = load_addr & ~(align - 1);
-        mem_size = this_top - mem_base;
+        (void)CHECKED_ADD(
+            load_addr, phdr->p_memsz, panic(true, "elf: load_addr + p_memsz overflow")
+        );
 
         memcpy((void *)(uintptr_t)load_addr, elf + (phdr->p_offset), phdr->p_filesz);
 
@@ -1247,7 +1255,10 @@ again:
             panic(true, "elf: Failed to apply relocations");
         }
 
-        sync_icache_range(mem_base, mem_base + mem_size);
+#if !defined(__i386__) && !defined(__x86_64__)
+        uint64_t align = phdr->p_align <= 1 ? 1 : phdr->p_align;
+        sync_icache_range(load_addr & ~(align - 1), load_addr + phdr->p_memsz);
+#endif
     }
 
     elf64_free_relocations(&reloc_state);

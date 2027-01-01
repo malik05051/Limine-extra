@@ -213,7 +213,7 @@ static void load_module(struct boot_param *p, char *config) {
             print("linux: Loading module `%#`...\n", module_path);
         }
 
-        struct file_handle *module_file = uri_open(module_path, MEMMAP_BOOTLOADER_RECLAIMABLE, false);
+        struct file_handle *module_file = uri_open_unread(module_path);
         if (!module_file) {
             panic(true, "linux: failed to open module `%s`. Is the path correct?", module_path);
         }
@@ -239,11 +239,11 @@ static void load_module(struct boot_param *p, char *config) {
 
     size_t offset = 0;
     for (size_t i = 0; i < module_count; i++) {
-        size_t module_size = modules[i]->size;
-        fread(modules[i], p->module_base + offset, 0, module_size);
-        fclose(modules[i]);
-
         char *module_path = config_get_value(config, i, "MODULE_PATH");
+
+        size_t module_size = modules[i]->size;
+        uri_read(modules[i], module_path, p->module_base + offset);
+        fclose(modules[i]);
 
         tpm_measure_path(TPM_PCR_BOOT_AUTH, TPM_EV_IPL, "module_path: ", module_path);
         tpm_measure(TPM_PCR_LOADED_IMAGES, TPM_EV_IPL,
@@ -306,9 +306,7 @@ static void prepare_device_tree_blob(struct boot_param *p) {
         panic(true, "linux: failed to set UEFI system table pointer: '%s'", fdt_strerror(ret));
     }
 
-    // Report UEFI Secure Boot state via the /chosen FDT property. Values
-    // match Linux's efi_secureboot_mode enum: 2 = disabled, 3 = enabled.
-    ret = fdt_set_chosen_uint32(dtb, "linux,uefi-secure-boot", secure_boot_active ? 3 : 2);
+    ret = fdt_set_chosen_uint32(dtb, "linux,uefi-secure-boot", linux_secure_boot_mode());
     if (ret < 0) {
         panic(true, "linux: failed to set UEFI secure boot state: '%s'", fdt_strerror(ret));
     }
@@ -675,9 +673,12 @@ noreturn static void jump_to_kernel(struct boot_param *p) {
     if (entry_offset >= p->kernel_size) {
         panic(false, "linux: kernel entry point lies outside the image");
     }
-    void *entry = p->kernel_base + entry_offset;
+    // The firmware need not map the kernel's physical address as executable.
+    // The cached window needs no page tables (LoongArch Reference Manual,
+    // Volume 1, V1.11, 5.2.1).
+    uintptr_t entry = (uint64_t)0x9 << 60 | ((uintptr_t)p->kernel_base + entry_offset);
 
-    printv("linux: kernel entry point at %p\n", entry);
+    printv("linux: kernel entry point at %p\n", (void *)entry);
 
     sync_icache_range((uintptr_t)p->kernel_base, (uintptr_t)p->kernel_base + p->kernel_size);
 
@@ -719,6 +720,12 @@ noreturn void linux_load(char *config, char *cmdline) {
     if (cmdline != NULL) {
         tpm_measure(TPM_PCR_BOOT_AUTH, TPM_EV_IPL,
                     cmdline, strlen(cmdline), "cmdline: ", cmdline);
+    }
+
+    // Nothing goes where the tree that the kernel gets reserves memory.
+    const void *device_tree = get_device_tree_blob(config, 0, false, false);
+    if (device_tree != NULL) {
+        fdt_reserve_memory(device_tree);
     }
 
     struct file_handle *kernel_file;
@@ -830,7 +837,11 @@ noreturn void linux_load(char *config, char *cmdline) {
     }
 #endif
 
-    p.dtb = get_device_tree_blob(config, 0x1000, true, true);
+    // The 4KiB are for what goes into the tree beside the command line.
+    size_t dtb_room = CHECKED_ADD(
+        strlen(cmdline), 0x1000, panic(true, "linux: Command line too long")
+    );
+    p.dtb = get_device_tree_blob(config, dtb_room, true, true);
 
     prepare_device_tree_blob(&p);
 

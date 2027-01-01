@@ -17,6 +17,7 @@
 #include <compress/gzip.h>
 
 static bool optional_resource = false;
+static bool leave_unread = false;
 
 // Only returns for an optional resource, which the caller then backs out of.
 #define URI_ERROR(FMT, ...) do { \
@@ -142,22 +143,13 @@ static bool parse_bios_partition(char *loc, int *drive, int *partition) {
     return true;
 }
 
-// Under Fast Boot, firmware may connect a controller's boot disk alone. A
-// volume not found may be on one of its other disks, so all are connected and
-// the search is had again.
-static bool connect_all(void) {
-#if defined(UEFI)
-    return disk_connect_all();
-#else
-    return false;
-#endif
-}
-
 static struct volume *volume_by_coord(bool optical, int drive, int partition) {
     struct volume *volume = volume_get_by_coord(optical, drive, partition);
-    if (volume == NULL && connect_all()) {
+#if defined(UEFI)
+    if (volume == NULL && disk_connect_all()) {
         volume = volume_get_by_coord(optical, drive, partition);
     }
+#endif
     return volume;
 }
 
@@ -205,9 +197,11 @@ static struct volume *volume_by_guid_str(char *guid_str) {
 
 static struct file_handle *uri_guid_dispatch(char *guid_str, char *path) {
     struct volume *volume = volume_by_guid_str(guid_str);
-    if (volume == NULL && connect_all()) {
+#if defined(UEFI)
+    if (volume == NULL && disk_connect_all()) {
         volume = volume_by_guid_str(guid_str);
     }
+#endif
 
     if (volume == NULL) {
         return NULL;
@@ -218,9 +212,11 @@ static struct file_handle *uri_guid_dispatch(char *guid_str, char *path) {
 
 static struct file_handle *uri_fslabel_dispatch(char *fslabel, char *path) {
     struct volume *volume = volume_get_by_fslabel(fslabel);
-    if (volume == NULL && connect_all()) {
+#if defined(UEFI)
+    if (volume == NULL && disk_connect_all()) {
         volume = volume_get_by_fslabel(fslabel);
     }
+#endif
 
     if (volume == NULL) {
         return NULL;
@@ -399,6 +395,10 @@ struct file_handle *uri_open(char *uri, uint32_t type, bool allow_high_mem
         URI_ERROR("Secure Boot is active and URI `%#` has no associated hash!", uri);
         fclose(raw);
         return NULL;
+    }
+
+    if (leave_unread && !gz_compressed) {
+        return raw;
     }
 
     uint8_t hash_buf[BLAKE2B_OUT_BYTES];
@@ -685,6 +685,17 @@ grew:;
 #endif
     }
 
+    if (gz_compressed && gzip_failed(top)) {
+        if (!optional_resource) {
+            panic(false, "gzip: decompression error");
+        }
+        print("gzip: decompression error in `%#`\n", uri);
+        fclose(top);
+        uri_release_range(buf_addr, buf_cap);
+        pmm_free(raw_path_copy, raw_path_len);
+        return NULL;
+    }
+
     // Finalise the hash check now that every byte has flowed through the filter.
     if (hash_fh != NULL && !blake2b_check_hash(hash_fh, hash_buf)
      && !uri_hash_mismatch(uri)) {
@@ -791,3 +802,40 @@ struct file_handle *uri_peek(char *uri) {
 }
 
 #endif
+
+struct file_handle *uri_open_unread(char *uri) {
+    leave_unread = true;
+#if defined(__i386__)
+    struct file_handle *ret = uri_open(uri, MEMMAP_BOOTLOADER_RECLAIMABLE, false, NULL, NULL);
+#else
+    struct file_handle *ret = uri_open(uri, MEMMAP_BOOTLOADER_RECLAIMABLE, true);
+#endif
+    leave_unread = false;
+    return ret;
+}
+
+void uri_read(struct file_handle *fh, char *uri, void *buf) {
+    char *resource, *root, *path, *hash;
+    if (!uri_resolve(uri, &resource, &root, &path, &hash)) {
+        panic(false, "uri: `%#` was not opened", uri);
+    }
+
+    fread(fh, buf, 0, fh->size);
+
+    // The hash of a compressed resource is not that of what it decodes to, and
+    // was checked before that.
+    if (hash == NULL || *resource == '$') {
+        return;
+    }
+
+    uint8_t hash_buf[BLAKE2B_OUT_BYTES];
+    for (size_t i = 0; i < sizeof(hash_buf); i++) {
+        hash_buf[i] = digit_to_int(hash[i * 2]) << 4 | digit_to_int(hash[i * 2 + 1]);
+    }
+    uint8_t digest[BLAKE2B_OUT_BYTES];
+    blake2b(digest, buf, fh->size);
+    if (memcmp(digest, hash_buf, sizeof(hash_buf)) != 0) {
+        // Only returns where the user has it used anyway.
+        uri_hash_mismatch(uri);
+    }
+}

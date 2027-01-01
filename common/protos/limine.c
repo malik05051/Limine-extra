@@ -24,13 +24,14 @@
 #include <lib/term.h>
 #include <flanterm_backends/fb.h>
 #include <sys/pic.h>
+#include <sys/cc.h>
 #include <sys/lapic.h>
 #include <sys/iommu.h>
 #include <sys/idt.h>
 #include <fs/file.h>
 #include <mm/pmm.h>
+#include <mm/vmm.h>
 #include <pxe/tftp.h>
-#include <drivers/edid.h>
 #include <drivers/vga_textmode.h>
 #include <lib/rand.h>
 #define LIMINE_NO_POINTERS
@@ -287,6 +288,8 @@ flush:
             continue;
         }
 
+        uint64_t flags = VMM_FLAG_WRITE | VMM_FLAG_FB;
+
         uint64_t base   = _memmap[i].base;
         uint64_t length = _memmap[i].length;
         uint64_t top    = CHECKED_ADD(base, length, continue);
@@ -295,10 +298,15 @@ flush:
         uint64_t aligned_top    = ALIGN_UP(top, 0x1000, continue);
         uint64_t aligned_length = aligned_top - aligned_base;
 
+        uint64_t phys = aligned_base;
+#if defined(UEFI) && defined(__x86_64__)
+        phys |= cc_framebuffer_bit(aligned_base);
+#endif
+
         if (base_revision == 0) {
-            map_pages(pagemap, aligned_base, aligned_base, VMM_FLAG_WRITE | VMM_FLAG_FB, aligned_length);
+            map_pages(pagemap, aligned_base, phys, flags, aligned_length);
         }
-        map_pages(pagemap, direct_map_offset + aligned_base, aligned_base, VMM_FLAG_WRITE | VMM_FLAG_FB, aligned_length);
+        map_pages(pagemap, direct_map_offset + aligned_base, phys, flags, aligned_length);
     }
 
     // XXX we do this as a quick and dirty way to switch to the higher half
@@ -498,10 +506,6 @@ static struct limine_file get_file(struct file_handle *file, char *cmdline) {
 
         ret.mbr_disk_id = mbr_get_id(vol->backing_dev ?: vol);
 
-        if (vol->guid_valid) {
-            memcpy(&ret.part_uuid, &vol->guid, sizeof(struct limine_uuid));
-        }
-
         if (vol->part_guid_valid) {
             memcpy(&ret.gpt_part_uuid, &vol->part_guid, sizeof(struct limine_uuid));
         }
@@ -579,6 +583,13 @@ static void *_get_request(uint64_t id[4], size_t size) {
 #define FEAT_END } while (0);
 
 noreturn void limine_load(char *config, char *cmdline) {
+#if defined(UEFI) && (defined(__x86_64__) || defined(__aarch64__))
+    const char *guest = cc_guest_name();
+    if (guest != NULL) {
+        panic(true, "limine: Not supported in confidential computing guests (%s)", guest);
+    }
+#endif
+
 #if defined(UEFI)
     if (cmdline != NULL) {
         tpm_measure(TPM_PCR_BOOT_AUTH, TPM_EV_IPL,
@@ -609,6 +620,19 @@ noreturn void limine_load(char *config, char *cmdline) {
     }
 #endif
 
+    // Nothing goes where the device tree reserves memory. The tree also serves
+    // init_smp(), which could no longer open a file once boot services are
+    // gone. One that cannot be read is no reason to stop a boot that does not
+    // ask for it.
+    void *device_tree = get_device_tree_blob(config, 0, false, false);
+    if (device_tree != NULL) {
+        fdt_reserve_memory(device_tree);
+        // The caller's copy may be in memory that is reserved now.
+        if (cmdline != NULL) {
+            cmdline = strdup(cmdline);
+        }
+    }
+
     char *kernel_path = config_get_value(config, 0, "PATH");
     if (kernel_path == NULL) {
         kernel_path = config_get_value(config, 0, "KERNEL_PATH");
@@ -622,12 +646,14 @@ noreturn void limine_load(char *config, char *cmdline) {
     }
 
     struct file_handle *kernel_file;
-    if ((kernel_file = uri_open(kernel_path, MEMMAP_BOOTLOADER_RECLAIMABLE, false
 #if defined(__i386__)
-        , NULL, NULL
+    kernel_file = uri_open(kernel_path, MEMMAP_KERNEL_AND_MODULES, false, NULL, NULL);
+#else
+    kernel_file = uri_open(kernel_path, MEMMAP_KERNEL_AND_MODULES, false);
 #endif
-    )) == NULL)
+    if (kernel_file == NULL) {
         panic(true, "limine: Failed to open executable with path `%#`. Is the path correct?", kernel_path);
+    }
 
     char *k_path_copy = ext_mem_alloc(strlen(kernel_path) + 1);
     strcpy(k_path_copy, kernel_path);
@@ -1694,7 +1720,7 @@ FEAT_START
         fbp[i].mode_count = fbs[i].mode_count;
 
         if (fbs[i].edid != NULL) {
-            fbp[i].edid_size = sizeof(struct edid_info_struct);
+            fbp[i].edid_size = fbs[i].edid_size;
             fbp[i].edid = reported_addr(fbs[i].edid);
         }
 
@@ -1967,6 +1993,12 @@ FEAT_START
         break; // no TPM or capture failed
     }
 
+    // PROTOCOL.md promises a log of all measurements.
+    if (tpm_event_log_is_truncated()) {
+        tpm_release_event_log();
+        break;
+    }
+
     tpm_event_log_response = ext_mem_alloc(sizeof(struct limine_tpm_event_log_response));
 
     tpm_event_log_response->format = tpm_event_log_format;
@@ -1976,16 +2008,6 @@ FEAT_START
 
     tpm_event_log_request->response = reported_addr(tpm_event_log_response);
 FEAT_END
-
-#if defined(__aarch64__) || defined(__loongarch64)
-    // init_smp() runs once boot services are gone, where its device tree
-    // fallback could no longer open a file for itself. ACPI answers first, so a
-    // dtb_path this boot never reads must cost it the tree rather than the boot.
-    void *smp_dtb = NULL;
-    if (have_request(LIMINE_MP_REQUEST_ID)) {
-        smp_dtb = get_device_tree_blob(config, 0, false, false);
-    }
-#endif
 
     efi_leave_boot_services();
 
@@ -2007,7 +2029,11 @@ FEAT_START
     struct limine_efi_memmap_response *efi_memmap_response =
         ext_mem_alloc(sizeof(struct limine_efi_memmap_response));
 
-    efi_memmap_response->memmap = reported_addr(efi_mmap);
+    // The firmware may have put its own where the device tree reserves memory.
+    void *reported_efi_mmap = ext_mem_alloc(efi_mmap_size);
+    memcpy(reported_efi_mmap, efi_mmap, efi_mmap_size);
+
+    efi_memmap_response->memmap = reported_addr(reported_efi_mmap);
     efi_memmap_response->memmap_size = efi_mmap_size;
     efi_memmap_response->desc_size = efi_desc_size;
     efi_memmap_response->desc_version = efi_desc_ver;
@@ -2029,12 +2055,39 @@ FEAT_END
             efi_map_runtime_entries();
 #endif
         }
+
+        // Firmware may name a table so far up that the direct map would reach
+        // into the executable by it.
+        uint64_t direct_map_size = FIXED_HIGHER_HALF_OFFSET_64 - direct_map_offset;
+        for (size_t i = 0; i < memmap_entries; i++) {
+            if (memmap[i].type == MEMMAP_RESERVED_MAPPED
+             && memmap[i].base + memmap[i].length > direct_map_size) {
+                memmap[i].length = 0;
+            }
+        }
+
         pmm_sanitise_entries(memmap, &memmap_entries, true);
     }
+
+#if defined(UEFI) && defined(__i386__)
+    // limine_spinup_32 still runs on the firmware's stack once these page
+    // tables are in use, within 256 bytes of the stack pointer here.
+    if (device_tree != NULL) {
+        uintptr_t stack_pointer;
+        asm volatile ("movl %%esp, %[value]" : [value] "=r"(stack_pointer) :: "memory");
+        uintptr_t stack_base = ALIGN_DOWN(stack_pointer - 256, 4096);
+        uintptr_t stack_top = ALIGN_DOWN(stack_pointer + 256, 4096) + 4096;
+        memmap_alloc_range(
+            stack_base, stack_top - stack_base, MEMMAP_BOOTLOADER_RECLAIMABLE, 0, true, false, true
+        );
+    }
+#endif
 
     pagemap_t pagemap = {0};
     pagemap = build_pagemap(base_revision, nx_available, ranges, ranges_count,
                             physical_base, virtual_base, direct_map_offset);
+    pmm_kept_memory_type = base_revision >= 4 ? MEMMAP_RESERVED_MAPPED : MEMMAP_RESERVED;
+    pmm_retype_reserved_ranges();
 
     // MP
 FEAT_START
@@ -2052,19 +2105,20 @@ FEAT_START
                         paging_mode,
                         pagemap, mp_request->flags & LIMINE_MP_REQUEST_X86_64_X2APIC, nx_available,
                         direct_map_offset, true);
-    bool x2apic_enabled = (mp_request->flags & LIMINE_MP_REQUEST_X86_64_X2APIC) && (rdmsr(0x1b) & (1 << 10));
+    bool x2apic_enabled = (mp_request->flags & LIMINE_MP_REQUEST_X86_64_X2APIC) != 0
+                       && lapic_in_x2apic_mode();
 #elif defined(__aarch64__)
     uint64_t bsp_mpidr;
 
-    mp_info = init_smp(smp_dtb, &cpu_count, &bsp_mpidr,
-                        pagemap, LIMINE_MAIR(fb_attr), LIMINE_TCR(tsz, pa, ds), LIMINE_SCTLR,
-                        direct_map_offset, drop_to_el1);
+    mp_info = init_smp(
+        device_tree, &cpu_count, &bsp_mpidr, pagemap, LIMINE_MAIR(fb_attr),
+        LIMINE_TCR(tsz, pa, ds), LIMINE_SCTLR, direct_map_offset, drop_to_el1
+    );
 #elif defined(__riscv)
     mp_info = init_smp(&cpu_count, pagemap, direct_map_offset);
 #elif defined(__loongarch64)
     uint32_t bsp_phys_id;
-    mp_info = init_smp(smp_dtb, &cpu_count, &bsp_phys_id, pagemap,
-                        direct_map_offset);
+    mp_info = init_smp(device_tree, &cpu_count, &bsp_phys_id, pagemap, direct_map_offset);
 #else
 #error Unknown architecture
 #endif
@@ -2078,7 +2132,7 @@ FEAT_START
         // init_smp() can give up before it enables x2APIC. Without a local
         // APIC, the ID is the initial one that CPUID reports.
         bool have_lapic = lapic_check();
-        x2apic_enabled = have_lapic && (rdmsr(0x1b) & (1 << 10));
+        x2apic_enabled = have_lapic && lapic_in_x2apic_mode();
         if (x2apic_enabled) {
             bsp_lapic_id = x2apic_read(LAPIC_REG_ID);
         } else if (have_lapic) {
@@ -2153,12 +2207,6 @@ FEAT_START
 
     mp_request->response = reported_addr(mp_response);
 FEAT_END
-
-#if defined(__aarch64__) || defined(__loongarch64)
-    if (smp_dtb != NULL) {
-        pmm_free(smp_dtb, fdt_totalsize(smp_dtb));
-    }
-#endif
 
 #if defined(__x86_64__) || defined(__i386__)
     // If there was no MP request, the kernel has no way to tell us it supports

@@ -111,6 +111,15 @@ static struct iso9660_contexts_node *contexts = NULL;
 // Maximum directory size to prevent memory exhaustion (64MB)
 #define ISO9660_MAX_DIR_SIZE (64 * 1024 * 1024)
 
+// ECMA-119 6th edition, 7.8.1.4, has the length count whole sectors, as the
+// arithmetic that skips to the next sector needs, but not all writers do.
+static uint32_t iso9660_dir_size(uint32_t length) {
+    if (length > ISO9660_MAX_DIR_SIZE) {
+        return 0;
+    }
+    return ALIGN_UP(length, ISO9660_SECTOR_SIZE, return 0);
+}
+
 // The dispatcher tries each filesystem in turn, so failing to find a primary
 // volume descriptor just means this is not the one.
 static bool iso9660_find_PVD(struct iso9660_primary_volume *desc, struct volume *vol) {
@@ -176,12 +185,8 @@ static bool iso9660_cache_root(struct volume *vol,
         return false;
     }
 
-    *root_size = pv.root.extent_size.little;
-
-    // Validate root directory size to prevent memory exhaustion, and require
-    // sector alignment so directory-traversal sector-skip arithmetic is sound.
-    if (*root_size == 0 || *root_size > ISO9660_MAX_DIR_SIZE
-     || *root_size % ISO9660_SECTOR_SIZE != 0) {
+    *root_size = iso9660_dir_size(pv.root.extent_size.little);
+    if (*root_size == 0) {
         return false;
     }
 
@@ -496,8 +501,8 @@ static struct iso9660_directory_entry *iso9660_find(void *buffer, uint32_t size,
             continue;
         }
 
-        char entry_filename[256];
-        bool rr = load_name(entry_filename, 256, entry, context);
+        char entry_filename[ROCK_RIDGE_MAX_FILENAME + 1];
+        bool rr = load_name(entry_filename, sizeof(entry_filename), entry, context);
 
         if (rr && !case_insensitive_fopen) {
             if (strcmp(filename, entry_filename) == 0) {
@@ -549,7 +554,7 @@ struct file_handle *iso9660_open(struct volume *vol, const char *path) {
     uint32_t next_sector = 0;
     uint32_t next_size = 0;
 
-    char filename[ROCK_RIDGE_MAX_FILENAME];
+    char filename[ROCK_RIDGE_MAX_FILENAME + 1];
     while (true) {
         // Skip any consecutive slashes
         while (*path == '/') {
@@ -569,7 +574,7 @@ struct file_handle *iso9660_open(struct volume *vol, const char *path) {
         }
 
         char *aux = filename;
-        char *aux_end = filename + ROCK_RIDGE_MAX_FILENAME - 1;
+        char *aux_end = filename + sizeof(filename) - 1;
         while (!(*path == '/' || *path == '\0')) {
             if (aux >= aux_end) {
                 panic(false, "iso9660: Path component exceeds maximum length");
@@ -591,7 +596,8 @@ struct file_handle *iso9660_open(struct volume *vol, const char *path) {
         next_sector = entry->extent.little + entry->extended_attribute_length;
         next_size = entry->extent_size.little;
 
-        if (*path != '\0' && !(entry->flags & ISO9660_FLAG_DIRECTORY)) {
+        bool is_directory = (entry->flags & ISO9660_FLAG_DIRECTORY) != 0;
+        if (is_directory != (*path != 0)) {
             if (!first) {
                 pmm_free(current, current_size);
             }
@@ -613,7 +619,7 @@ struct file_handle *iso9660_open(struct volume *vol, const char *path) {
             // load_name returns false on the ISO-9660 fallback path but
             // still populates the buffer; treat an empty buffer as the only
             // "no usable name" case.
-            char base_name[256];
+            char base_name[ROCK_RIDGE_MAX_FILENAME + 1];
             load_name(base_name, sizeof(base_name), entry, ret->context);
 
             while (e->flags & ISO9660_FLAG_MULTI_EXTENT) {
@@ -623,7 +629,7 @@ struct file_handle *iso9660_open(struct volume *vol, const char *path) {
                 // Per ECMA-119, multi-extent continuation records must share
                 // the file identifier of the first record. Refuse to splice
                 // in unrelated entries.
-                char next_name[256];
+                char next_name[ROCK_RIDGE_MAX_FILENAME + 1];
                 load_name(next_name, sizeof(next_name), next, ret->context);
                 if (base_name[0] == '\0' || strcmp(base_name, next_name) != 0) {
                     break;
@@ -679,16 +685,12 @@ struct file_handle *iso9660_open(struct volume *vol, const char *path) {
             pmm_free(current, current_size);
         }
 
-        // Validate directory size to prevent memory exhaustion, and require
-        // sector alignment so directory-traversal sector-skip arithmetic is
-        // sound.
-        if (next_size == 0 || next_size > ISO9660_MAX_DIR_SIZE
-         || next_size % ISO9660_SECTOR_SIZE != 0) {
+        current_size = iso9660_dir_size(next_size);
+        if (current_size == 0) {
             pmm_free(ret, sizeof(struct iso9660_file_handle));
             return NULL;
         }
 
-        current_size = next_size;
         current = ext_mem_alloc(current_size);
 
         first = false;

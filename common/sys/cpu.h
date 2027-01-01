@@ -11,12 +11,17 @@
 static inline bool cpuid(uint32_t leaf, uint32_t subleaf,
           uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx) {
     uint32_t cpuid_max;
-    asm volatile ("cpuid"
-                  : "=a" (cpuid_max)
-                  : "a" (leaf & 0x80000000)
-                  : "ebx", "ecx", "edx");
-    if (leaf > cpuid_max)
+    asm volatile (
+        "cpuid"
+        : [cpuid_max] "=a"(cpuid_max)
+        : [leaf] "a"(leaf & 0xc0000000)
+        : "ebx", "ecx", "edx", "memory"
+    );
+    // Out-of-range leaves are answered as another leaf, which may look like a
+    // high limit.
+    if (leaf > cpuid_max || cpuid_max - (leaf & 0xc0000000) > 0xffff) {
         return false;
+    }
     asm volatile ("cpuid"
                   : "=a" (*eax), "=b" (*ebx), "=c" (*ecx), "=d" (*edx)
                   : "a" (leaf), "c" (subleaf));
@@ -252,10 +257,6 @@ static inline uint64_t tsc_freq_arch(void) {
         :: "memory" \
     ); \
 } while (0)
-
-static inline void sync_icache_range(uintptr_t start, uintptr_t end) {
-    (void)start; (void)end;
-}
 
 #elif defined(__aarch64__)
 

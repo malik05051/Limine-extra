@@ -10,8 +10,6 @@ extern bool bad_config;
 
 struct menu_entry {
     char *name;
-    // Set only for entries whose identifier is fixed by something outside the
-    // menu: a Type #1 entry is addressed by its filename, not by its title.
     char *bli_id;
     struct menu_entry *parent;
     struct menu_entry *sub;
@@ -22,6 +20,9 @@ struct menu_entry {
     bool skipped;
     bool dup_index_computed;
     size_t dup_index;
+#if defined(UEFI)
+    size_t bli_last_suffix;
+#endif
 };
 
 struct conf_tuple {
@@ -34,6 +35,8 @@ extern struct menu_entry *menu_tree;
 int init_config_disk(struct volume *part);
 bool init_config_smbios(void);
 int init_config(size_t config_size);
+// Whether a checksum for the config is enrolled in the executable.
+bool config_checksum_enrolled(void);
 
 #if defined(UEFI)
 const char *config_get_raw(size_t *size_out);

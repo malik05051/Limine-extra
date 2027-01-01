@@ -92,6 +92,11 @@
 
 .section .text
 
+// GNU as 2.29 calls these without the PLT, which a shared object may only do
+// if they are hidden.
+.hidden kmain
+.hidden ap_main
+
 .globl _start
 _start:
     pushfq

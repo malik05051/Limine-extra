@@ -17,6 +17,7 @@
 #include <lib/term.h>
 #include <lib/elsewhere.h>
 #include <sys/pic.h>
+#include <sys/cc.h>
 #include <sys/cpu.h>
 #include <sys/idt.h>
 #include <sys/iommu.h>
@@ -95,6 +96,13 @@ static bool overlaps_loader_memory(uint64_t base, uint64_t top) {
 
 noreturn void multiboot2_load(char *config, char* cmdline) {
     struct file_handle *kernel_file;
+
+#if defined(UEFI) && defined(__x86_64__)
+    const char *guest = cc_guest_name();
+    if (guest != NULL) {
+        panic(true, "multiboot2: Not supported in confidential computing guests (%s)", guest);
+    }
+#endif
 
 #if defined(UEFI)
     if (cmdline != NULL) {
@@ -290,11 +298,14 @@ noreturn void multiboot2_load(char *config, char* cmdline) {
             // We always align the modules ;^)
             case MULTIBOOT_HEADER_TAG_MODULE_ALIGN:
                 break;
+            // BIOS has no boot services to leave running.
             case MULTIBOOT_HEADER_TAG_EFI_BS:
+#if defined(UEFI)
                 print("multiboot2: Warning: EFI_BS tag requested but not supported\n");
                 if (is_required) {
                     panic(true, "multiboot2: EFI_BS tag is required but not supported");
                 }
+#endif
                 break;
 
             case MULTIBOOT_HEADER_TAG_RELOCATABLE: {
@@ -365,6 +376,9 @@ noreturn void multiboot2_load(char *config, char* cmdline) {
             load_src = 0;
             load_addr = addresstag->header_addr - header_offset;
         }
+        if (load_src > kernel_file_size) {
+            panic(true, "multiboot2: Load source exceeds kernel file size");
+        }
 
         size_t load_size;
         if (addresstag->load_end_addr != 0) {
@@ -373,9 +387,6 @@ noreturn void multiboot2_load(char *config, char* cmdline) {
             }
             load_size = addresstag->load_end_addr - load_addr;
         } else {
-            if (load_src > kernel_file_size) {
-                panic(true, "multiboot2: Load source exceeds kernel file size");
-            }
             load_size = kernel_file_size - load_src;
         }
 
@@ -390,16 +401,13 @@ noreturn void multiboot2_load(char *config, char* cmdline) {
             bss_size = addresstag->bss_end_addr - bss_addr;
         }
 
-        if (load_src > kernel_file_size || load_size > kernel_file_size - load_src) {
-            panic(true, "multiboot2: load_src + load_size exceeds kernel file size");
-        }
-
         size_t full_size = CHECKED_ADD(load_size, bss_size,
             panic(true, "multiboot2: load_size + bss_size overflow"));
 
         void *elsewhere = ext_mem_alloc(full_size);
 
-        memcpy(elsewhere, kernel + load_src, load_size);
+        // What load_end_addr takes in past the end of the file stays zero.
+        memcpy(elsewhere, kernel + load_src, MIN(load_size, kernel_file_size - load_src));
 
         if (entry_point == 0xffffffff) {
             panic(true, "multiboot2: Using address tag but entry address tag missing");

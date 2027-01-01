@@ -41,7 +41,7 @@ const char *config_get_raw(size_t *size_out) {
 #if defined(UEFI)
 
 #define EFI_APP_PATH_LEN 128
-static char efi_app_path[128] = {0};
+static char efi_app_path[EFI_APP_PATH_LEN] = { 0 };
 
 static bool init_efi_app_path(size_t *len_out) {
     efi_status status;
@@ -148,7 +148,7 @@ int init_config_disk(struct volume *part) {
     if (!init_efi_app_path(&len)) {
         use_default_efi_search_path = true;
     } else {
-        if (len + sizeof("limine.conf") >= EFI_APP_PATH_LEN) {
+        if (len > sizeof(efi_app_path) - sizeof("limine.conf")) {
             use_default_efi_search_path = true;
         } else {
             strcpy(efi_app_path + len, "limine.conf");
@@ -437,21 +437,26 @@ static bool has_macro_references(const char *config, size_t config_size) {
     return false;
 }
 
-int init_config(size_t config_size) {
-    config_b2sum += sizeof(CONFIG_B2SUM_SIGNATURE) - 1;
+static const char *enrolled_checksum(void) {
+    return config_b2sum + sizeof(CONFIG_B2SUM_SIGNATURE) - 1;
+}
 
-    if (memcmp((void *)config_b2sum, CONFIG_B2SUM_EMPTY, 128) == 0) {
-        secure_boot_active = false;
-    } else {
+bool config_checksum_enrolled(void) {
+    return memcmp(enrolled_checksum(), CONFIG_B2SUM_EMPTY, 128) != 0;
+}
+
+int init_config(size_t config_size) {
+    if (config_checksum_enrolled()) {
         editor_enabled = false;
 
         uint8_t out_buf[BLAKE2B_OUT_BYTES];
         blake2b(out_buf, config_addr, config_size - 2);
         uint8_t hash_buf[BLAKE2B_OUT_BYTES];
 
+        const char *checksum = enrolled_checksum();
         for (size_t i = 0; i < BLAKE2B_OUT_BYTES; i++) {
-            int hi = digit_to_int(config_b2sum[i * 2]);
-            int lo = digit_to_int(config_b2sum[i * 2 + 1]);
+            int hi = digit_to_int(checksum[i * 2]);
+            int lo = digit_to_int(checksum[i * 2 + 1]);
             if (hi == -1 || lo == -1) {
                 panic(false, "!!! INVALID CHARACTER IN CONFIG CHECKSUM !!!");
             }
@@ -601,13 +606,26 @@ int init_config(size_t config_size) {
 
 static const char *lastkey;
 
+struct value_buf {
+    char *data;
+    size_t size;
+};
+
+static char *value_buf_set(struct value_buf *buf, const char *value, size_t len) {
+    if (len >= buf->size) {
+        buf->data = pmm_realloc(buf->data, buf->size, len + 1);
+        buf->size = len + 1;
+    }
+    memcpy(buf->data, value, len);
+    buf->data[len] = '\0';
+    return buf->data;
+}
+
 struct conf_tuple config_get_tuple(const char *config, size_t index,
                                    const char *key1, const char *key2) {
-    // Static buffers for return values.
-    // Callers must copy the result if they need persistence across calls.
-    #define CONF_TUPLE_BUF_SIZE 4096
-    static char value1_buf[CONF_TUPLE_BUF_SIZE];
-    static char value2_buf[CONF_TUPLE_BUF_SIZE];
+    // Each call reuses the buffers for return values. Callers must copy the
+    // result if they need persistence across calls.
+    static struct value_buf value1_buf, value2_buf;
 
     struct conf_tuple conf_tuple;
 
@@ -615,25 +633,13 @@ struct conf_tuple config_get_tuple(const char *config, size_t index,
     if (tmp == NULL) {
         return (struct conf_tuple){0};
     }
-    size_t len = strlen(tmp);
-    if (len >= CONF_TUPLE_BUF_SIZE) {
-        len = CONF_TUPLE_BUF_SIZE - 1;
-    }
-    memcpy(value1_buf, tmp, len);
-    value1_buf[len] = '\0';
-    conf_tuple.value1 = value1_buf;
+    conf_tuple.value1 = value_buf_set(&value1_buf, tmp, strlen(tmp));
 
     const char *lk1 = lastkey;
 
     tmp = config_get_value(lk1, 0, key2);
     if (tmp != NULL) {
-        len = strlen(tmp);
-        if (len >= CONF_TUPLE_BUF_SIZE) {
-            len = CONF_TUPLE_BUF_SIZE - 1;
-        }
-        memcpy(value2_buf, tmp, len);
-        value2_buf[len] = '\0';
-        conf_tuple.value2 = value2_buf;
+        conf_tuple.value2 = value_buf_set(&value2_buf, tmp, strlen(tmp));
     } else {
         conf_tuple.value2 = NULL;
     }
@@ -654,10 +660,9 @@ struct conf_tuple config_get_tuple(const char *config, size_t index,
 }
 
 char *config_get_value(const char *config, size_t index, const char *key) {
-    // Static buffer for return values.
-    // Callers must copy the result if they need persistence across calls.
-    #define CONFIG_VALUE_BUF_SIZE 4096
-    static char buf[CONFIG_VALUE_BUF_SIZE];
+    // Each call reuses the buffer for return values. Callers must copy the
+    // result if they need persistence across calls.
+    static struct value_buf buf;
 
     if (!key || !config_ready)
         return NULL;
@@ -686,13 +691,8 @@ char *config_get_value(const char *config, size_t index, const char *key) {
             for (value_len = 0;
                  config[i + value_len] != SEPARATOR && config[i + value_len];
                  value_len++);
-            if (value_len >= CONFIG_VALUE_BUF_SIZE) {
-                value_len = CONFIG_VALUE_BUF_SIZE - 1;
-            }
-            memcpy(buf, config + i, value_len);
-            buf[value_len] = '\0';
             lastkey = config + i;
-            return buf;
+            return value_buf_set(&buf, config + i, value_len);
         }
     }
 

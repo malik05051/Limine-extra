@@ -1,3 +1,5 @@
+#include <stddef.h>
+#include <stdint.h>
 #include <pxe/tftp.h>
 #include <pxe/pxe.h>
 #if defined(BIOS)
@@ -17,44 +19,74 @@ uint8_t cached_dhcp_packet[DHCP_ACK_PACKET_LEN] = { 0 };
 size_t cached_dhcp_packet_len = 0;
 bool cached_dhcp_ack_valid = false;
 
+// Offsets into a DHCP message (RFC 2131, figure 1), that of the options past
+// their magic cookie.
+#define DHCP_SIADDR 20
+#define DHCP_OPTIONS 240
+
+// A DHCP server that is the TFTP server itself may leave the next server field
+// zero, but always sends its identifier (RFC 2131, table 3).
+static uint32_t dhcp_next_server(const uint8_t *packet, size_t len) {
+    uint32_t addr;
+    memcpy(&addr, packet + DHCP_SIADDR, sizeof(uint32_t));
+
+    size_t i = DHCP_OPTIONS;
+    while (addr == 0 && i + 1 < len && packet[i] != 255) {
+        // Pad has no length octet.
+        if (packet[i] == 0) {
+            i++;
+            continue;
+        }
+
+        if (packet[i] == 54 && packet[i + 1] == 4 && i + 6 <= len) {
+            memcpy(&addr, packet + i + 2, sizeof(uint32_t));
+        }
+        i += 2 + packet[i + 1];
+    }
+
+    return addr;
+}
+
 #if defined(BIOS)
 
-static uint32_t get_boot_server_info(void) {
+static const uint8_t *get_cached_packet(uint16_t type, size_t *len) {
     // Leaving Buffer and BufferSize zero makes PXE report where its own copy of
     // the packet lives (PXE 2.1, 3.4.1), so no buffer has to be sized for a
     // packet of unknown length.
-    struct pxenv_get_cached_info cached_info = {
-        .status = 0,
-        .packet_type = PXENV_PACKET_TYPE_CACHED_REPLY,
-    };
-
-    int ret = pxe_call(PXENV_GET_CACHED_INFO, ((uint16_t)rm_seg(&cached_info)), (uint16_t)rm_off(&cached_info));
-    if (ret) {
-        panic(false, "tftp: Failed to get cached DHCP reply (status %x)", cached_info.status);
+    struct pxenv_get_cached_info info = { .packet_type = type };
+    int ret = pxe_call(PXENV_GET_CACHED_INFO, rm_seg(&info), rm_off(&info));
+    if (ret != 0 || info.status != 0 || info.buffer_size < sizeof(struct bootph)) {
+        return NULL;
     }
 
-    if (cached_info.buffer_size < sizeof(struct bootph)) {
-        panic(false, "tftp: Cached DHCP reply too short (%u bytes)", cached_info.buffer_size);
+    *len = info.buffer_size;
+    return (void *)(uintptr_t)rm_desegment(info.buffer.segment, info.buffer.offset);
+}
+
+static uint32_t get_boot_server_info(void) {
+    size_t len;
+    const uint8_t *reply = get_cached_packet(PXENV_PACKET_TYPE_CACHED_REPLY, &len);
+    if (reply == NULL) {
+        // Some stacks only have this where no boot server but the DHCP server
+        // replied.
+        reply = get_cached_packet(PXENV_PACKET_TYPE_DHCP_ACK, &len);
     }
 
-    struct bootph *reply = (struct bootph *)rm_desegment(cached_info.buffer.segment, cached_info.buffer.offset);
+    if (reply == NULL) {
+        panic(false, "tftp: The PXE stack has no DHCP reply cached");
+    }
 
-    return reply->sip;
+    return dhcp_next_server(reply, len);
 }
 
 static void cache_dhcp_ack(void) {
-    struct pxenv_get_cached_info cached_info = {
-        .status = 0,
-        .packet_type = PXENV_PACKET_TYPE_DHCP_ACK,
-    };
-
-    int ret = pxe_call(PXENV_GET_CACHED_INFO, ((uint16_t)rm_seg(&cached_info)), (uint16_t)rm_off(&cached_info));
-    if (ret || cached_info.buffer_size < sizeof(struct bootph)) {
+    size_t len;
+    const uint8_t *ack = get_cached_packet(PXENV_PACKET_TYPE_DHCP_ACK, &len);
+    if (ack == NULL) {
         return;
     }
 
-    void *ack = (void *)rm_desegment(cached_info.buffer.segment, cached_info.buffer.offset);
-    cached_dhcp_packet_len = MIN(cached_info.buffer_size, DHCP_ACK_PACKET_LEN);
+    cached_dhcp_packet_len = MIN(len, (size_t)DHCP_ACK_PACKET_LEN);
     memcpy(cached_dhcp_packet, ack, cached_dhcp_packet_len);
     cached_dhcp_ack_valid = true;
 }
@@ -154,8 +186,14 @@ struct file_handle *tftp_open(struct volume *part, const char *server_addr, cons
         return NULL;
     }
 
-    uint16_t alloc_mtu = mtu;  // Save original MTU for allocation/free
-    uint8_t *buf = conv_mem_alloc(alloc_mtu);
+    // One buffer serves every file, as conv_mem_alloc() never hands out freed
+    // memory again.
+    static uint8_t *buf = NULL;
+    static uint16_t alloc_mtu = 0;
+    if (alloc_mtu < mtu) {
+        buf = conv_mem_alloc(mtu);
+        alloc_mtu = mtu;
+    }
 
     mtu = open.packet_size;
     handle->fd = ext_mem_alloc(handle->size);
@@ -200,8 +238,6 @@ struct file_handle *tftp_open(struct volume *part, const char *server_addr, cons
         panic(false, "tftp: Close failure");
     }
 
-    pmm_free(buf, alloc_mtu);
-
     return handle;
 }
 
@@ -240,7 +276,7 @@ static union efi_ip_address *parse_ip_addr(struct volume *part, const char *serv
         if (part->pxe_base_code->mode->pxe_reply_received) packet = &part->pxe_base_code->mode->pxe_reply;
         else if (part->pxe_base_code->mode->proxy_offer_received) packet = &part->pxe_base_code->mode->proxy_offer;
         else packet = &part->pxe_base_code->mode->dhcp_ack;
-        memcpy(out.addr, packet->dhcpv4.bootp_si_addr, 4);
+        out.addr[0] = dhcp_next_server(packet->raw, sizeof(packet->raw));
         if (!cached_dhcp_ack_valid && part->pxe_base_code->mode->dhcp_ack_received) {
             union efi_pxe_base_code_packet *ack = &part->pxe_base_code->mode->dhcp_ack;
             cached_dhcp_packet_len = dhcp_packet_len(ack->raw, sizeof(ack->raw));

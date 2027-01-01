@@ -4,9 +4,11 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <sys/lapic.h>
+#include <sys/cc.h>
 #include <sys/cpu.h>
 #include <lib/misc.h>
 #include <lib/acpi.h>
+#include <mm/efi_pt.h>
 #include <mm/pmm.h>
 
 #define LAPIC_REG_LVT_CMCI    0x2f0
@@ -152,7 +154,7 @@ static bool lvt_should_mask(uint32_t lvt) {
 }
 
 void lapic_configure_handoff_state(void) {
-    bool is_x2 = !!(rdmsr(0x1b) & (1 << 10));
+    bool is_x2 = lapic_in_x2apic_mode();
 
     uint32_t max_lvt;
     if (is_x2) {
@@ -241,8 +243,7 @@ void lapic_configure_handoff_state(void) {
 }
 
 void lapic_configure_bsp(void) {
-    // Detect x2APIC from MSR
-    bool is_x2 = !!(rdmsr(0x1b) & (1 << 10));
+    bool is_x2 = lapic_in_x2apic_mode();
 
     // Find the BSP entry by matching LAPIC ID
     uint32_t bsp_lapic_id;
@@ -326,14 +327,35 @@ bool lapic_check(void) {
     return true;
 }
 
+bool lapic_in_x2apic_mode(void) {
+#if defined(UEFI) && defined(__x86_64__)
+    if (cc_x2apic_only()) {
+        return true;
+    }
+#endif
+    return (rdmsr(0x1b) & (1 << 10)) != 0;
+}
+
+static uintptr_t xapic_base(void) {
+#if defined(UEFI) && defined(__x86_64__)
+    if (cc_guest() != CC_GUEST_NONE) {
+        static uintptr_t base = 0;
+        if (base == 0) {
+            base = rdmsr(0x1b) & 0xfffffffffffff000;
+        }
+        efi_pt_map_device(base, 0x1000);
+        return base;
+    }
+#endif
+    return (uintptr_t)(rdmsr(0x1b) & 0xfffffffffffff000);
+}
+
 uint32_t lapic_read(uint32_t reg) {
-    size_t lapic_mmio_base = (size_t)(rdmsr(0x1b) & 0xfffffffffffff000);
-    return mmind(lapic_mmio_base + reg);
+    return mmind(xapic_base() + reg);
 }
 
 void lapic_write(uint32_t reg, uint32_t data) {
-    size_t lapic_mmio_base = (size_t)(rdmsr(0x1b) & 0xfffffffffffff000);
-    mmoutd(lapic_mmio_base + reg, data);
+    mmoutd(xapic_base() + reg, data);
 }
 
 void lapic_icr_wait(void) {
@@ -378,28 +400,27 @@ bool x2apic_check(void) {
     return true;
 }
 
-static bool x2apic_mode = false;
-
 bool x2apic_enable(void) {
-    uint64_t ia32_apic_base = rdmsr(0x1b);
-
     // On already, it either passed x2apic_check() or could not be turned
     // off, and is the mode to use either way.
-    if (!(ia32_apic_base & (1 << 10))) {
+    if (!lapic_in_x2apic_mode()) {
         if (!x2apic_check()) {
             return false;
         }
 
-        ia32_apic_base |= (1 << 10);
-        wrmsr(0x1b, ia32_apic_base);
+        wrmsr(0x1b, rdmsr(0x1b) | (1 << 10));
     }
-
-    x2apic_mode = true;
 
     return true;
 }
 
 bool x2apic_disable(void) {
+#if defined(UEFI) && defined(__x86_64__)
+    if (cc_x2apic_only()) {
+        return false;
+    }
+#endif
+
     uint64_t msr = rdmsr(0x1b);
     if (!(msr & (1 << 10)))
         return true;
@@ -438,10 +459,10 @@ bool x2apic_disable(void) {
     msr |= (1ULL << 11);
     wrmsr(0x1b, msr);
 
-    x2apic_mode = false;
-
-    // Restore LAPIC state. SVR is restored last to re-enable the APIC.
+    // The SVR goes before the LVT entries, which stay masked while the APIC is
+    // software disabled (Intel SDM 325462-093, 13.4.7.2), as it is by now.
     lapic_write(LAPIC_REG_TPR, saved_tpr);
+    lapic_write(LAPIC_REG_SVR, saved_svr);
     lapic_write(LAPIC_REG_LVT_TIMER, saved_timer);
     lapic_write(LAPIC_REG_LVT_LINT0, saved_lint0);
     lapic_write(LAPIC_REG_LVT_LINT1, saved_lint1);
@@ -449,16 +470,19 @@ bool x2apic_disable(void) {
     if (max_lvt >= 4) lapic_write(LAPIC_REG_LVT_PMC, saved_pmc);
     if (max_lvt >= 5) lapic_write(LAPIC_REG_LVT_THERMAL, saved_thermal);
     if (max_lvt >= 6) lapic_write(LAPIC_REG_LVT_CMCI, saved_cmci);
-    lapic_write(LAPIC_REG_SVR, saved_svr);
+
+#if defined(UEFI) && defined(__x86_64__)
+    efi_pt_unmap_device();
+#endif
 
     return true;
 }
 
 void lapic_eoi(void) {
-    if (!x2apic_mode) {
-        lapic_write(0xb0, 0);
+    if (lapic_in_x2apic_mode()) {
+        x2apic_write(LAPIC_REG_EOI, 0);
     } else {
-        x2apic_write(0xb0, 0);
+        lapic_write(LAPIC_REG_EOI, 0);
     }
 }
 
@@ -590,6 +614,9 @@ static void io_apic_clear_remote_irr(size_t io_apic, uintptr_t ioredtbl,
 
 void io_apic_mask_all(bool mask_nmi_and_extint) {
     for (size_t i = 0; i < max_io_apics; i++) {
+#if defined(UEFI) && defined(__x86_64__)
+        efi_pt_map_device(io_apics[i]->address, 0x1000);
+#endif
         if (io_apic_is_absent(i)) {
             continue;
         }

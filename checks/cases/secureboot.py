@@ -8,7 +8,8 @@ from harness.ports import UEFI_PORTS
 from harness.report import unescape
 from harness import images, secureboot
 from harness.screen import Font, builtin_font
-from cases._common import entry, kernel_file, screen_text, wait_panic
+from cases._common import entry, kernel_file, read, screen_text, wait_panic
+from cases.linux import bzimage, hexint, stub, stub_report, x86_report
 
 # UEFI Secure Boot: what USAGE.md ("Secure Boot") says Limine enforces once
 # Secure Boot is active and a config hash is enrolled, and that without an
@@ -179,3 +180,67 @@ def sb_setup_mode(t):
     m.press('ret')
     t.expect_eq(unescape(t.kernel_report(m)['cmdline']), 'secure boot', '[spec] a kernel without a hash boots')
 
+
+@check(ports=UEFI_PORTS, tags=['secureboot', 'menu'])
+def sb_without_config(t):
+    """With no config found the menu is as locked down as with one: with a
+    config hash enrolled, no editor and no UEFI Shell key, and without, the
+    blank entry editor and the UEFI Shell key are there."""
+    code, _ = need_firmware(t)
+    for enrolled in (True, False):
+        tree = Tree()
+        tree.add('/EFI/BOOT/' + t.port.efi_name, HostFile(limine_efi(t, 'timeout: 0\n' if enrolled else None)))
+        tree.add('/' + t.port.shell_name, b'not a real shell, never loaded')
+        vars_path = secureboot.enrolled_vars(t.env, t.port, t.path(f'sbvars{enrolled}.fd'))
+        m = t.boot(t.boot_disk(tree), code_file=code, vars_file=vars_path, **secureboot.machine_options(t.port))
+        text = screen_text(t.wait_text(m, 'config file not found'))
+        for label in ('Blank Entry', 'UEFI Shell'):
+            t.expect_eq(label in text, not enrolled, f'enrolled: {enrolled}, {label} offered')
+        m.stop()
+
+
+# On LoongArch the protocol has no place to tell it.
+@check(ports=[p for p in UEFI_PORTS if p != 'uefi-loongarch64'], tags=['secureboot', 'linux'])
+def sb_linux(t):
+    """The kernel is told that Secure Boot is enabled where Limine enforces
+    it, disabled where the firmware has it off, here in Setup Mode, and
+    nothing, 0, where the firmware alone enforces it [user]."""
+    image = read((bzimage(t) if t.port.is_x86 else stub(t)).path)
+    config = 'timeout: 0\n' + entry('Linux', protocol='linux', path=f'boot():/Image#{b2(image)}', cmdline='x')
+    for keys, enrolled, want in ((True, True, 3), (True, False, 0), (False, True, 2), (False, False, 2)):
+        m = sb_boot(t, config, enrolled=enrolled, keys=keys, files={'/Image': image})
+        if t.port.is_x86:
+            mode = hexint(x86_report(t, m), 'bp.secure_boot')
+        else:
+            mode = hexint(stub_report(t, m), 'chosen.linux,uefi-secure-boot')
+        t.expect_eq(mode, want, f'the keys enrolled: {keys}, a config checksum: {enrolled}')
+        m.stop()
+
+
+@check(ports=UEFI_PORTS, tags=['secureboot', 'linux'])
+def sb_linux_modules(t):
+    """Enforcing Secure Boot, Limine takes no Linux module without a hash, or
+    with a wrong one."""
+    image = read((bzimage(t) if t.port.is_x86 else stub(t)).path)
+    for uri, message in (('boot():/i', 'Secure Boot is active and URI `boot():/i` has no associated hash!'),
+                         (f'boot():/i#{b2(b"other")}', 'Blake2b hash for URI `boot():/i` does not match!')):
+        config = 'timeout: 0\nhash_mismatch_panic: no\n' + entry(
+            'Linux', protocol='linux', path=f'boot():/Image#{b2(image)}', cmdline='x', modules=[(uri, None)])
+        m = sb_boot(t, config, files={'/Image': image, '/i': b'a module'})
+        t.expect_eq(wait_panic(t, m)[0], message, message)
+        m.stop()
+
+
+@check(ports=['uefi-ia32', 'uefi-x86-64'], tags=['secureboot', 'linux', 'tpm'])
+def sb_linux_empty_initrd(t):
+    """An empty module is hashed and measured but takes no space in the handoff."""
+    from cases.tpm import tpm_firmware
+    tpm_firmware(t)
+    image = bytearray(read(bzimage(t).path))
+    image[0x22c:0x230] = b'\xff' * 4  # initrd_addr_max
+    config = 'timeout: 0\n' + entry('Linux', protocol='linux', path=f'boot():/Image#{b2(image)}',
+                                   modules=[(f'boot():/empty#{b2(b"")}', None)])
+    m = sb_boot(t, config, files={'/Image': bytes(image), '/empty': b''}, tpm=t.software_tpm())
+    report = x86_report(t, m)
+    t.expect_eq((hexint(report, 'bp.ramdisk_image'), hexint(report, 'bp.ramdisk_size')), (0, 0),
+                'no ramdisk for an empty module')

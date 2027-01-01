@@ -214,7 +214,8 @@ static void check_state(const char *who, uint64_t *st, int base_rev, bool is_bsp
 static void check_pstate_extras(int base_rev) {
     // Read where implemented; reading an absent one would fault.
     uint64_t mmfr1 = READ_SYSREG(id_aa64mmfr1_el1);
-    uint64_t mmfr2 = READ_SYSREG(id_aa64mmfr2_el1);
+    // GNU as 2.29 only knows ID_AA64MMFR2_EL1 for later architectures.
+    uint64_t mmfr2 = READ_SYSREG(s3_0_c0_c7_2);
     uint64_t pfr0 = READ_SYSREG(id_aa64pfr0_el1);
     uint64_t pfr1 = READ_SYSREG(id_aa64pfr1_el1);
     if ((mmfr1 >> 20) & 0xf) {
@@ -279,13 +280,6 @@ void arch_check_entry(int base_rev, uint64_t entry_point) {
     check_pstate_extras(base_rev);
 }
 
-void arch_prepare_aps(void) {
-}
-
-void arch_ap_hook(unsigned slot) {
-    (void)slot;
-}
-
 void arch_check_ap(int base_rev, unsigned slot, struct limine_mp_info *info) {
     uint64_t *st = ap_states[slot];
     char who[24] = "aarch64.ap.";
@@ -307,8 +301,4 @@ void arch_check_late(int base_rev, uint64_t rsdp) {
     (void)base_rev;
     (void)rsdp;
     fact("aarch64.mpidr", "%lx", READ_SYSREG(mpidr_el1) & 0xff00ffffff);
-}
-
-void arch_dtb(const void *dtb) {
-    (void)dtb;
 }

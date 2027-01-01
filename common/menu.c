@@ -6,19 +6,19 @@
 #include <menu.h>
 #include <lib/bli.h>
 #include <lib/bls.h>
-#include <lib/smbios.h>
-#include <lib/uki.h>
 #include <lib/print.h>
 #include <lib/misc.h>
 #include <lib/libc.h>
 #include <lib/config.h>
 #if defined(UEFI)
+#   include <efi.h>
 #  include <lib/tpm.h>
 #endif
 #include <lib/term.h>
 #include <lib/gterm.h>
 #include <lib/getchar.h>
 #include <lib/uri.h>
+#include <lib/uki.h>
 #include <mm/pmm.h>
 #include <drivers/vbe.h>
 #include <drivers/vga_textmode.h>
@@ -30,6 +30,7 @@
 #include <protos/multiboot2.h>
 #include <protos/efi_boot_entry.h>
 #include <protos/limine.h>
+#include <sys/cc.h>
 #include <sys/cpu.h>
 #include <lib/misc.h>
 
@@ -122,8 +123,9 @@ static uint64_t parse_timeout_ms(const char *str) {
             if (multiplier != 0) {
                 milliseconds += (*str - '0') * multiplier;
                 multiplier /= 10;
-            } else if (*str != '0' && milliseconds < 999) {
+            } else if (*str != '0') {
                 milliseconds++;
+                break;
             }
 
             str++;
@@ -307,6 +309,17 @@ static void print_branding(void) {
     }
 }
 
+#if defined(UEFI)
+static void extend_branding(const char *item) {
+    size_t old_len = strlen(menu_branding);
+    size_t item_len = strlen(item);
+    menu_branding = pmm_realloc(menu_branding, old_len + 1, old_len + item_len + 3);
+    memcpy(menu_branding + old_len - 1, ", ", 2);
+    memcpy(menu_branding + old_len + 1, item, item_len);
+    memcpy(menu_branding + old_len + 1 + item_len, ")", 2);
+}
+#endif
+
 static bool parse_rgb_colour_value(const char *str, uint32_t *out) {
     const char *end;
     uint32_t v = strtoui(str, &end, 16);
@@ -330,7 +343,7 @@ static uint32_t brighten_rgb(uint32_t rgb) {
 no_unwind bool booting_from_editor = false;
 static no_unwind bool booting_from_blank = false;
 static no_unwind char saved_orig_entry[EDITOR_MAX_BUFFER_SIZE];
-static no_unwind char saved_title[256];
+no_unwind static char saved_entry_path[MENU_PATH_MAX];
 
 static size_t get_line_offset(size_t *displacement, size_t index, const char *buffer) {
     size_t offset = 0;
@@ -500,7 +513,6 @@ char *config_entry_editor(const char *title, const char *orig_entry) {
 
     if (booting_from_editor) {
         orig_entry = saved_orig_entry;
-        title = saved_title;
     }
 
     size_t cursor_offset  = 0;
@@ -558,35 +570,24 @@ refresh:
         print("\n\n");
     }
 
+    // Leave room on both sides for the arrows so the title stays centred.
+    size_t max_title = terms[0]->cols - 4 - (window_row > 0 ? 8 : 0);
+    size_t keep;
+    size_t width = display_width(title, max_title - 3, &keep);
+    size_t shown = width > max_title ? max_title : width;
     print(SERIAL_CONSOLE ? "/" : "┌");
     for (size_t i = 0; i < terms[0]->cols - 2; i++) {
-        switch (i) {
-            case 1: case 2: case 3:
-                if (window_row > 0) {
-                    print(SERIAL_CONSOLE ? "^" : "↑");
-                    break;
-                }
-                // FALLTHRU
-            default: {
-                size_t title_length = strlen(title);
-                size_t max_title = terms[0]->cols - 4;
-                size_t display_length = title_length;
-                bool truncated = false;
-                if (display_length > max_title && max_title > 3) {
-                    display_length = max_title;
-                    truncated = true;
-                }
-                if (i == (terms[0]->cols - display_length - 4) / 2) {
-                    if (truncated) {
-                        print(SERIAL_CONSOLE ? "|%S...|" : "┤%S...├", title, (size_t)(display_length - 3));
-                    } else {
-                        print(SERIAL_CONSOLE ? "|%s|" : "┤%s├", title);
-                    }
-                    i += (display_length + 2) - 1;
-                } else {
-                    print(SERIAL_CONSOLE ? "-" : "─");
-                }
+        if (window_row > 0 && i >= 1 && i <= 3) {
+            print(SERIAL_CONSOLE ? "^" : "\u2191");
+        } else if (i == (terms[0]->cols - shown - 4) / 2) {
+            if (width > max_title) {
+                print(SERIAL_CONSOLE ? "|%S...\e[0m|" : "\u2524%S...\e[0m\u251c", title, keep);
+            } else {
+                print(SERIAL_CONSOLE ? "|%s\e[0m|" : "\u2524%s\e[0m\u251c", title);
             }
+            i += shown + 1;
+        } else {
+            print(SERIAL_CONSOLE ? "-" : "\u2500");
         }
     }
     size_t tmpx, tmpy;
@@ -866,15 +867,6 @@ tab_part:
         case GETCHAR_F10:
             memcpy(saved_orig_entry, buffer, buffer_len);
             saved_orig_entry[buffer_len] = 0;
-            size_t title_len = strlen(title);
-            if (title_len >= sizeof(saved_title)) {
-                title_len = sizeof(saved_title) - 4;
-                memcpy(saved_title, title, title_len);
-                memcpy(saved_title + title_len, "...", 4);
-            } else {
-                memcpy(saved_title, title, title_len);
-                saved_title[title_len] = 0;
-            }
             pmm_free(cell_map, cell_map_size);
             mouse_erase_pointer();
             editor_no_term_reset ? editor_no_term_reset = false : reset_term();
@@ -987,24 +979,23 @@ static inline bool should_skip_entry(struct menu_entry *entry) {
     return false;
 }
 
-// Count visible (non-skipped) entries in a subtree, respecting expansion state.
-static size_t count_visible_entries(struct menu_entry *entry) {
+// Count visible rows up to a sibling, or to the end of the list.
+static size_t count_visible_entries(struct menu_entry *entry, struct menu_entry *stop) {
     size_t count = 0;
-    while (entry != NULL) {
+    while (entry != stop) {
         if (should_skip_entry(entry)) {
             entry = entry->next;
             continue;
         }
         count++;
         if (entry->sub && entry->expanded) {
-            count += count_visible_entries(entry->sub);
+            count += count_visible_entries(entry->sub, NULL);
         }
         entry = entry->next;
     }
     return count;
 }
 
-#if defined(UEFI)
 // Count same-named non-skipped siblings preceding this entry (for #N suffix).
 static size_t get_sibling_dup_index(struct menu_entry *entry) {
     if (entry->dup_index_computed) {
@@ -1025,68 +1016,48 @@ static size_t get_sibling_dup_index(struct menu_entry *entry) {
     return index;
 }
 
-// Write a name into buf, escaping \, / and # characters.
-// Returns number of bytes written (not counting NUL terminator).
-static size_t escape_name(const char *name, char *buf, size_t buf_size) {
-    if (buf_size == 0) {
-        return 0;
-    }
-    size_t j = 0;
-    for (size_t i = 0; name[i] != '\0'; i++) {
-        if (name[i] == '\\' || name[i] == '/' || name[i] == '#') {
-            if (j + 2 < buf_size) {
-                buf[j++] = '\\';
-                buf[j++] = name[i];
-            } else {
-                break;
-            }
-        } else {
-            if (j + 1 < buf_size) {
-                buf[j++] = name[i];
-            } else {
-                break;
-            }
-        }
-    }
-    buf[j] = '\0';
-    return j;
-}
-
-static void get_entry_path(struct menu_entry *entry, char *buf, size_t buf_size, size_t *pos) {
-    if (entry == NULL || buf_size == 0) {
-        return;
-    }
-
+// A truncated path still supplies the prefix for a BLI identifier. Return
+// buf_size in that case so the prefix is never saved as an entry's path.
+static size_t get_entry_path(struct menu_entry *entry, char *buf, size_t buf_size) {
+    size_t pos = 0;
     if (entry->parent != NULL) {
-        get_entry_path(entry->parent, buf, buf_size, pos);
-        if (*pos < buf_size - 1) {
-            buf[(*pos)++] = '/';
+        pos = get_entry_path(entry->parent, buf, buf_size);
+        if (pos >= buf_size - 1) {
+            return buf_size;
         }
+        buf[pos++] = '/';
     }
 
-    size_t remaining = *pos < buf_size ? buf_size - *pos : 0;
-    *pos += escape_name(entry->name, buf + *pos, remaining);
+    for (const char *p = entry->name; *p != '\0'; p++) {
+        bool escape = *p == '\\' || *p == '/' || *p == '#';
+        if (buf_size - pos <= (escape ? 2 : 1)) {
+            goto truncated;
+        }
+        if (escape) {
+            buf[pos++] = '\\';
+        }
+        buf[pos++] = *p;
+    }
 
     size_t dup_index = get_sibling_dup_index(entry);
-    if (dup_index > 0 && *pos < buf_size - 1) {
-        buf[(*pos)++] = '#';
-        char digits[16];
-        size_t ndigits = 0;
-        size_t val = dup_index;
-        do {
-            digits[ndigits++] = '0' + (val % 10);
-            val /= 10;
-        } while (val > 0);
-        for (size_t i = ndigits; i > 0 && *pos < buf_size - 1; i--) {
-            buf[(*pos)++] = digits[i - 1];
+    if (dup_index != 0) {
+        char suffix[22] = "#";
+        size_t len = append_uint_dec(suffix + 1, dup_index) - suffix;
+        if (len >= buf_size - pos) {
+            goto truncated;
         }
+        memcpy(buf + pos, suffix, len);
+        pos += len;
     }
+    buf[pos] = '\0';
+    return pos;
 
-    if (*pos < buf_size) {
-        buf[*pos] = '\0';
-    }
+truncated:
+    buf[pos] = '\0';
+    return buf_size;
 }
 
+#if defined(UEFI)
 // systemd takes a boot loader entry identifier only as a filename within
 // [a-zA-Z0-9+_.@-], so the canonical entry path is mapped onto that set:
 // '/' becomes '.', any other byte outside it '-'. Where two entries map to
@@ -1101,13 +1072,11 @@ static bool bli_id_char_ok(char c) {
 
 static void bli_entry_base_id(struct menu_entry *entry, char *buf) {
     char path[MENU_PATH_MAX];
-    size_t pos = 0;
-
     if (entry->bli_id != NULL) {
         strncpy(path, entry->bli_id, sizeof(path) - 1);
         path[sizeof(path) - 1] = '\0';
     } else {
-        get_entry_path(entry, path, sizeof(path), &pos);
+        get_entry_path(entry, path, sizeof(path));
     }
 
     const char *p = path;
@@ -1136,69 +1105,14 @@ static void bli_entry_base_id(struct menu_entry *entry, char *buf) {
     }
 }
 
-static bool bli_id_dups_before(struct menu_entry *node, struct menu_entry *stop,
-                               const char *base, size_t *dups) {
-    for (; node != NULL; node = node->next) {
-        if (should_skip_entry(node)) {
-            continue;
-        }
-        if (node->sub != NULL) {
-            if (bli_id_dups_before(node->sub, stop, base, dups)) {
-                return true;
-            }
-            continue;
-        }
-        if (node == stop) {
-            return true;
-        }
-        char other[BLI_ID_MAX];
-        bli_entry_base_id(node, other);
-        if (strcmp(other, base) == 0) {
-            (*dups)++;
-        }
-    }
-    return false;
-}
-
-static void bli_entry_id(struct menu_entry *entry, char *buf) {
-    bli_entry_base_id(entry, buf);
-
-    size_t dups = 0;
-    bli_id_dups_before(menu_tree, entry, buf, &dups);
-    if (dups == 0) {
-        return;
-    }
-
-    size_t o = strlen(buf);
-    buf[o++] = '-';
-    char digits[20];
-    size_t ndigits = 0;
-    size_t val = dups + 1;
-    do {
-        digits[ndigits++] = '0' + (val % 10);
-        val /= 10;
-    } while (val > 0);
-    for (size_t i = ndigits; i > 0; i--) {
-        buf[o++] = digits[i - 1];
-    }
-    buf[o] = '\0';
-}
-
 static struct menu_entry *bli_id_to_entry(struct menu_entry *node, const char *id) {
     for (; node != NULL; node = node->next) {
-        if (should_skip_entry(node)) {
-            continue;
-        }
         if (node->sub != NULL) {
             struct menu_entry *found = bli_id_to_entry(node->sub, id);
             if (found != NULL) {
                 return found;
             }
-            continue;
-        }
-        char buf[BLI_ID_MAX];
-        bli_entry_id(node, buf);
-        if (strcmp(buf, id) == 0) {
+        } else if (node->bli_id != NULL && strcmp(node->bli_id, id) == 0) {
             return node;
         }
     }
@@ -1289,8 +1203,7 @@ static void uki_expand_entries(struct menu_entry *node) {
         size_t count = uki_extra_profiles(path, profiles, UKI_PROFILES_MAX);
 
         char entry_path[MENU_PATH_MAX];
-        size_t pos = 0;
-        get_entry_path(node, entry_path, sizeof(entry_path), &pos);
+        get_entry_path(node, entry_path, sizeof(entry_path));
 
         struct menu_entry *last = node;
         for (size_t i = 0; i < count; i++) {
@@ -1339,20 +1252,52 @@ static void uki_expand_entries(struct menu_entry *node) {
     }
 }
 
-static bool bli_publish_entries_walk(struct menu_entry *node) {
+
+static void bli_assign_id(struct menu_entry *entry) {
+    char id[BLI_ID_MAX];
+    bli_entry_base_id(entry, id);
+
+    // A literal name may already own the next numbered identifier.
+    struct menu_entry *owner = bli_id_to_entry(menu_tree, id);
+    if (owner != NULL) {
+        char *suffix = id + strlen(id);
+        *suffix++ = '-';
+        do {
+            append_uint_dec(suffix, ++owner->bli_last_suffix);
+        } while (bli_id_to_entry(menu_tree, id) != NULL);
+    }
+
+    // Pack the identifiers together, as each allocation takes a page.
+    static char *pool = NULL;
+    static size_t left = 0;
+    size_t len = strlen(id) + 1;
+    if (len > left) {
+        left = 4096;
+        pool = ext_mem_alloc(left);
+    }
+    memcpy(pool, id, len);
+    entry->bli_id = pool;
+    entry->bli_last_suffix = 1;
+    pool += len;
+    left -= len;
+}
+
+// Assign identifiers beyond LoaderEntries only on demand.
+static bool bli_assign_ids(struct menu_entry *node, bool publish) {
     for (; node != NULL; node = node->next) {
         if (should_skip_entry(node)) {
             continue;
         }
         if (node->sub != NULL) {
-            if (!bli_publish_entries_walk(node->sub)) {
+            if (!bli_assign_ids(node->sub, publish)) {
                 return false;
             }
             continue;
         }
-        char buf[BLI_ID_MAX];
-        bli_entry_id(node, buf);
-        if (!bli_entries_add(buf)) {
+        if (node->bli_id == NULL) {
+            bli_assign_id(node);
+        }
+        if (publish && !bli_entries_add(node->bli_id)) {
             return false;
         }
     }
@@ -1363,7 +1308,7 @@ static bool bli_publish_entries_walk(struct menu_entry *node) {
 // Parse one component from an escaped path string.
 // Writes the unescaped name into name_buf and the duplicate index into *dup_index.
 // Returns a pointer to the remainder of the path (past the separator).
-static const char *parse_path_component(const char *path, char **name_out, size_t *dup_index) {
+static const char *parse_path_component(const char *path, char **name_out, uint64_t *dup_index) {
     *dup_index = 0;
     const char *p = path;
 
@@ -1435,7 +1380,7 @@ static bool find_entry_by_path(const char *path, struct menu_entry *current_entr
                                 size_t base_index, struct menu_entry **found_entry,
                                 size_t *found_index, bool expand_dirs) {
     char *comp_name;
-    size_t dup_index = 0;
+    uint64_t dup_index = 0;
     const char *rest = parse_path_component(path, &comp_name, &dup_index);
     bool is_last = (*rest == '\0');
 
@@ -1460,11 +1405,11 @@ static bool find_entry_by_path(const char *path, struct menu_entry *current_entr
                 ret = true;
                 break;
             } else if (current_entry->sub != NULL) {
-                if (expand_dirs) {
-                    current_entry->expanded = true;
-                }
                 ret = find_entry_by_path(rest, current_entry->sub,
                                          idx + 1, found_entry, found_index, expand_dirs);
+                if (ret && expand_dirs) {
+                    current_entry->expanded = true;
+                }
                 break;
             }
         }
@@ -1475,7 +1420,7 @@ static bool find_entry_by_path(const char *path, struct menu_entry *current_entr
 
         idx++;
         if (current_entry->sub && current_entry->expanded) {
-            idx += count_visible_entries(current_entry->sub);
+            idx += count_visible_entries(current_entry->sub, NULL);
         }
 
         current_entry = current_entry->next;
@@ -1486,11 +1431,8 @@ static bool find_entry_by_path(const char *path, struct menu_entry *current_entr
 }
 
 #if defined(UEFI)
-// A LoaderEntries identifier names the entry; a path is also accepted, as
-// an older LoaderEntryDefault in NVRAM can hold one.
-// `@saved` stands for whatever was booted last rather than naming an entry.
-// Returns false when it stands for nothing yet, there having been no such
-// boot, so that the caller falls through to its next candidate.
+// `@saved` names the entry whose boot was recorded last, rather than an entry
+// directly. A missing saved entry lets the next candidate be tried.
 static bool resolve_saved_entry(char *path, size_t buf_size, bool *saved) {
     if (strcmp(path, BLI_SAVED_ENTRY) != 0) {
         return true;
@@ -1500,20 +1442,29 @@ static bool resolve_saved_entry(char *path, size_t buf_size, bool *saved) {
     return bli_get_last_booted_entry(path, buf_size);
 }
 
+// A LoaderEntries identifier names the entry; a path is also accepted, as
+// an older LoaderEntryDefault in NVRAM can hold one.
 static void find_entry_by_bli_id_or_path(const char *str,
                                          struct menu_entry **found_entry,
                                          size_t *found_index) {
     struct menu_entry *entry = bli_id_to_entry(menu_tree, str);
-    if (entry != NULL) {
-        char path[MENU_PATH_MAX];
-        size_t pos = 0;
-        get_entry_path(entry, path, sizeof(path), &pos);
-        find_entry_by_path(path, menu_tree, 0, found_entry, found_index, true);
-        if (*found_entry != NULL) {
-            return;
-        }
+    if (entry == NULL) {
+        bli_assign_ids(menu_tree, false);
+        entry = bli_id_to_entry(menu_tree, str);
     }
-    find_entry_by_path(str, menu_tree, 0, found_entry, found_index, true);
+    if (entry == NULL) {
+        find_entry_by_path(str, menu_tree, 0, found_entry, found_index, true);
+        return;
+    }
+
+    *found_entry = entry;
+    *found_index = 0;
+    while (entry->parent != NULL) {
+        entry->parent->expanded = true;
+        *found_index += count_visible_entries(entry->parent->sub, entry) + 1;
+        entry = entry->parent;
+    }
+    *found_index += count_visible_entries(menu_tree, entry);
 }
 #endif
 
@@ -1587,15 +1538,19 @@ static size_t print_tree(size_t offset, size_t window, const char *shift, size_t
             if (!no_print) print("\e[7m");
         }
         {
-            size_t name_len = strlen(current_entry->name);
+            size_t max_name = 0;
             if (!no_print) {
-                size_t prefix_len = shift ? strlen(shift) : 0;
-                size_t used = prefix_len + cur_len + 1 + 1; // shift + decorations + space before + space after
-                size_t max_name = (terms[0]->cols > used) ? terms[0]->cols - used : 0;
+                size_t used = strlen(shift) + cur_len + 2;
+                max_name = terms[0]->cols > used ? terms[0]->cols - used : 0;
+            }
+            size_t keep;
+            size_t limit = max_name > 3 ? max_name - 3 : 0;
+            size_t name_len = display_width(current_entry->name, limit, &keep);
+            if (!no_print) {
                 if (name_len > max_name && max_name > 3) {
-                    print(" %S...\e[27m\n", current_entry->name, (size_t)(max_name - 3));
+                    print(" %S...\e[0m\n", current_entry->name, keep);
                 } else {
-                    print(" %s \e[27m\n", current_entry->name);
+                    print(" %s \e[0m\n", current_entry->name);
                 }
             }
             (*max_height)++;
@@ -1618,8 +1573,8 @@ skip_line:
     return max_entries;
 }
 
-static struct memmap_entry *rewound_memmap = NULL;
-static size_t rewound_memmap_entries = 0;
+no_unwind static struct memmap_entry *rewound_memmap = NULL;
+no_unwind static size_t rewound_memmap_entries = 0;
 static no_unwind uint8_t *rewound_data;
 #if defined(BIOS)
 static no_unwind uint8_t *rewound_s2_data;
@@ -1636,13 +1591,14 @@ extern symbol bss_end;
 #endif
 
 static void menu_init_term(void) {
+    keyboard_layout_init();
+
     // If there is GRAPHICS config key and the value is "yes", enable graphics
 #if defined(BIOS)
     char *graphics = config_get_value(NULL, 0, "GRAPHICS");
 #elif defined(UEFI)
     char *graphics = "yes";
 #endif
-    keyboard_layout_init();
     if (graphics == NULL || strcmp(graphics, "no") != 0) {
         size_t req_width = 0, req_height = 0, req_bpp = 0;
 
@@ -1843,6 +1799,9 @@ noreturn void _menu(bool first_run) {
     uefi_shell_volume = boot_volume;
 #endif
 
+    // The compiler cannot see what the copies below touch.
+    asm volatile ("" ::: "memory");
+
     if (rewound_memmap != NULL) {
         memcpy(data_begin, rewound_data, data_size);
 #if defined(BIOS)
@@ -1867,6 +1826,8 @@ noreturn void _menu(bool first_run) {
         memcpy(rewound_bss, bss_begin, bss_size);
 #endif
     }
+
+    asm volatile ("" ::: "memory");
 
     term_fallback();
 
@@ -1930,8 +1891,9 @@ noreturn void _menu(bool first_run) {
         } else {
             // A rate the clock does not divide exactly programs a different
             // one; 50 is the slowest standard rate and bounds the wait.
-            uint64_t baudrate = strtoui(baudrate_s, NULL, 10);
-            if (baudrate < 50 || baudrate > 115200 || 115200 % baudrate != 0) {
+            const char *end;
+            uint64_t baudrate = strtoui(baudrate_s, &end, 10);
+            if (*end != '\0' || baudrate < 50 || baudrate > 115200 || 115200 % baudrate != 0) {
                 baudrate = 115200;
             }
             serial_baudrate = baudrate;
@@ -1961,10 +1923,6 @@ noreturn void _menu(bool first_run) {
     if (!tpm_present()) {
         measured_boot = false;
     }
-
-    // The machine's own description belongs to the platform's PCR, not to
-    // the ones this loader measures its payload into.
-    smbios_measure();
 
     // Measure the on-disk config bytes now that measured_boot is final.
     size_t raw_size;
@@ -2013,14 +1971,18 @@ noreturn void _menu(bool first_run) {
     }
     format_fg_rgb_escape(interface_help_colour_bright, help_bright_rgb);
 
+#if defined(UEFI)
     bool custom_branding = false;
+#endif
     {
         char *tmp = config_get_value(NULL, 0, "INTERFACE_BRANDING");
         if (tmp != NULL) {
             size_t len = strlen(tmp) + 1;
             menu_branding = ext_mem_alloc(len);
             memcpy(menu_branding, tmp, len);
+#if defined(UEFI)
             custom_branding = true;
+#endif
         }
     }
     if (menu_branding == NULL) {
@@ -2059,13 +2021,19 @@ noreturn void _menu(bool first_run) {
 #endif
     }
 
-    if (secure_boot_active && !custom_branding) {
-        const char *suffix = ", Secure Boot)";
-        size_t suffix_len = strlen(suffix) + 1;
-        size_t old_len = strlen(menu_branding);
-        menu_branding = pmm_realloc(menu_branding, old_len + 1, old_len + suffix_len);
-        memcpy(menu_branding + old_len - 1, suffix, suffix_len);
+#if defined(UEFI)
+    if (!custom_branding) {
+#if defined(__x86_64__) || defined(__aarch64__)
+        const char *guest = cc_guest_name();
+        if (guest != NULL) {
+            extend_branding(guest);
+        }
+#endif
+        if (secure_boot_active) {
+            extend_branding("Secure Boot");
+        }
     }
+#endif
 
     {
         char *tmp = config_get_value(NULL, 0, "INTERFACE_BRANDING_COLOUR");
@@ -2086,11 +2054,9 @@ noreturn void _menu(bool first_run) {
 
     bool has_entry = false;
     bool default_entry_unresolved = false;
-#if defined(UEFI)
-    bool use_saved_entry = false;
-#endif
 
 #if defined(UEFI)
+    bool use_saved_entry = false;
     uki_expand_entries(menu_tree);
 #endif
 
@@ -2099,7 +2065,7 @@ noreturn void _menu(bool first_run) {
 #if defined(UEFI)
     bli_publish_features();
     bli_entries_reset();
-    bli_publish_entries_walk(menu_tree);
+    bli_assign_ids(menu_tree, true);
     bli_entries_publish();
 
     {
@@ -2117,19 +2083,32 @@ noreturn void _menu(bool first_run) {
     }
 #endif
 
+    // The menu was rebuilt. Reopen the edited entry, expanding its parents, or
+    // keep the edits in the blank editor if the entry is gone.
+    if (booting_from_editor && !booting_from_blank) {
+        struct menu_entry *found = NULL;
+        size_t index;
+        find_entry_by_path(saved_entry_path, menu_tree, 0, &found, &index, true);
+        if (found != NULL && found->sub == NULL) {
+            selected_entry = index;
+            has_entry = true;
+        } else {
+            booting_from_blank = true;
+        }
+    }
+
 #if defined(UEFI)
     if (!has_entry) {
         char *remember_last = config_get_value(NULL, 0, "REMEMBER_LAST_ENTRY");
         if (remember_last != NULL && strcasecmp(remember_last, "yes") == 0) {
-            char last_entry_path[MENU_PATH_MAX];
-            size_t getvar_size = sizeof(last_entry_path);
-            if (gRT->get_variable(L"LimineLastBootedEntry",
-                                 &limine_efi_vendor_guid,
-                                 NULL,
-                                 &getvar_size,
-                                 last_entry_path) == 0 && getvar_size > 0) {
-                // Ensure NUL termination
-                last_entry_path[getvar_size < sizeof(last_entry_path) ? getvar_size : sizeof(last_entry_path) - 1] = '\0';
+            char last_entry_path[MENU_PATH_MAX + 1];
+            size_t getvar_size = MENU_PATH_MAX;
+            efi_status status = gRT->get_variable(
+                L"LimineLastBootedEntry", &limine_efi_vendor_guid, NULL, &getvar_size,
+                last_entry_path
+            );
+            if (status == EFI_SUCCESS && getvar_size > 0) {
+                last_entry_path[getvar_size] = '\0';
                 // Find the entry with this path, expand directories, and get its index.
                 struct menu_entry *found_entry = NULL;
                 size_t found_index = 0;
@@ -2157,26 +2136,22 @@ noreturn void _menu(bool first_run) {
                 }
             }
             if (is_index) {
-                selected_entry = strtoui(default_entry, NULL, 10);
+                uint64_t entry_number = strtoui(default_entry, NULL, 10);
                 // Indices are 1-based, so 0 names no entry.
-                if (selected_entry == 0) {
+                if (entry_number == 0 || entry_number > SIZE_MAX) {
                     default_entry_unresolved = true;
                 } else {
-                    selected_entry--;
+                    selected_entry = entry_number - 1;
                 }
             } else {
-                // Copy the path since find_entry_by_path calls config_get_value
-                // internally (via should_skip_entry), which clobbers the static buffer.
-                char default_entry_path[MENU_PATH_MAX];
-                size_t len = strlen(default_entry);
-                if (len >= sizeof(default_entry_path)) {
-                    len = sizeof(default_entry_path) - 1;
-                }
-                memcpy(default_entry_path, default_entry, len);
-                default_entry_path[len] = '\0';
+                // Copy the path since find_entry_by_path calls
+                // config_get_value internally (via should_skip_entry), which
+                // reuses its buffer.
+                char *default_entry_path = strdup(default_entry);
                 struct menu_entry *found_entry = NULL;
                 size_t found_index = 0;
                 find_entry_by_path(default_entry_path, menu_tree, 0, &found_entry, &found_index, true);
+                pmm_free(default_entry_path, strlen(default_entry_path) + 1);
                 if (found_entry != NULL) {
                     selected_entry = found_index;
                 } else {
@@ -2194,23 +2169,33 @@ noreturn void _menu(bool first_run) {
         struct menu_entry *found_entry = NULL;
         size_t found_index = 0;
 
-        // Find the entry, expand directories, and get its index. Nothing
-        // here marks an entry bad, so a preferred entry differs from the
-        // default only in being looked at first.
-        if (bli_get_preferred_entry(path, MENU_PATH_MAX)) {
-            if (resolve_saved_entry(path, MENU_PATH_MAX, &use_saved_entry)) {
-                find_entry_by_bli_id_or_path(path, &found_entry, &found_index);
-            }
+        if (bli_get_preferred_entry(path, MENU_PATH_MAX)
+         && resolve_saved_entry(path, MENU_PATH_MAX, &use_saved_entry)) {
+            find_entry_by_bli_id_or_path(path, &found_entry, &found_index);
         }
-        if (found_entry == NULL && bli_get_default_entry(path, MENU_PATH_MAX)) {
-            if (resolve_saved_entry(path, MENU_PATH_MAX, &use_saved_entry)) {
-                find_entry_by_bli_id_or_path(path, &found_entry, &found_index);
-            }
+        if (found_entry == NULL && bli_get_default_entry(path, MENU_PATH_MAX)
+         && resolve_saved_entry(path, MENU_PATH_MAX, &use_saved_entry)) {
+            find_entry_by_bli_id_or_path(path, &found_entry, &found_index);
         }
-
         if (found_entry != NULL) {
             selected_entry = found_index;
             has_entry = true;
+        }
+    }
+#endif
+
+#if defined(UEFI)
+    if (!has_entry) {
+        char path[MENU_PATH_MAX];
+        if (bli_get_default_entry(path, MENU_PATH_MAX)) {
+            // Find the entry, expand directories, and get its index.
+            struct menu_entry *found_entry = NULL;
+            size_t found_index = 0;
+            find_entry_by_bli_id_or_path(path, &found_entry, &found_index);
+            if (found_entry != NULL) {
+                selected_entry = found_index;
+                has_entry = true;
+            }
         }
     }
 #endif
@@ -2572,24 +2557,14 @@ timeout_aborted:
                 }
                 // Back past the siblings before this entry and all they have
                 // expanded, then one more row to the parent's.
-                struct menu_entry *sibling = parent->sub;
-                for (; sibling != selected_menu_entry; sibling = sibling->next) {
-                    if (should_skip_entry(sibling)) {
-                        continue;
-                    }
-                    selected_entry--;
-                    if (sibling->sub != NULL && sibling->expanded) {
-                        selected_entry -= count_visible_entries(sibling->sub);
-                    }
-                }
-                selected_entry--;
+                selected_entry -= count_visible_entries(parent->sub, selected_menu_entry) + 1;
                 goto refresh;
             }
             case GETCHAR_CURSOR_RIGHT:
             case 'l':
             case 'L':
             case '\n':
-            case ' ':
+            case ' ': {
             autoboot:
                 if (max_entries == 0) {
                     break;
@@ -2615,30 +2590,38 @@ timeout_aborted:
                 }
 
 #if defined(UEFI)
-                // Save the entry's path so it can persist between boots.
                 char entry_path[MENU_PATH_MAX];
-                size_t pos = 0;
-                get_entry_path(selected_menu_entry, entry_path, sizeof(entry_path), &pos);
-                gRT->set_variable(L"LimineLastBootedEntry",
-                                 &limine_efi_vendor_guid,
-                                 EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-                                 strlen(entry_path) + 1,
-                                 entry_path);
+                size_t len = get_entry_path(selected_menu_entry, entry_path, sizeof(entry_path));
+                uint32_t attrs = EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS
+                               | EFI_VARIABLE_RUNTIME_ACCESS;
+                efi_status status = EFI_BUFFER_TOO_SMALL;
+                if (len < sizeof(entry_path)) {
+                    status = gRT->set_variable(
+                        L"LimineLastBootedEntry", &limine_efi_vendor_guid, attrs, len + 1,
+                        entry_path
+                    );
+                }
+                if (status != EFI_SUCCESS) {
+                    // A prior choice would override the configured default.
+                    gRT->set_variable(
+                        L"LimineLastBootedEntry", &limine_efi_vendor_guid, attrs, 0, NULL
+                    );
+                }
 
-                // Before handing over: a boot that never completes must
-                // still have been counted.
-                bls_count_boot(selected_menu_entry->bli_id);
-
-                char entry_id[BLI_ID_MAX];
-                bli_entry_id(selected_menu_entry, entry_id);
-                bli_set_selected_entry(entry_id);
-
-                if (use_saved_entry) {
-                    bli_set_last_booted_entry(entry_id);
+                if (selected_menu_entry->bli_id == NULL) {
+                    bli_assign_ids(menu_tree, false);
+                }
+                if (selected_menu_entry->bli_id != NULL) {
+                    bli_set_selected_entry(selected_menu_entry->bli_id);
+                    bls_count_boot(selected_menu_entry->bli_id);
+                    if (use_saved_entry) {
+                        bli_set_last_booted_entry(selected_menu_entry->bli_id);
+                    }
                 }
 #endif
 
                 boot(selected_menu_entry->body);
+            }
             case 'e':
             case 'E': {
                 if (editor_enabled) {
@@ -2651,8 +2634,13 @@ timeout_aborted:
                     char *new_body = config_entry_editor(selected_menu_entry->name, selected_menu_entry->body);
                     // Drop half-delivered mouse input left over from the editor.
                     mouse_flush();
-                    if (new_body == NULL)
+                    if (new_body == NULL) {
                         goto refresh;
+                    }
+                    size_t len = get_entry_path(
+                        selected_menu_entry, saved_entry_path, sizeof(saved_entry_path)
+                    );
+                    booting_from_blank = len >= sizeof(saved_entry_path);
                     selected_menu_entry->body = new_body;
                     selected_menu_entry->skipped_computed = false;
                     selected_menu_entry->dup_index_computed = false;
@@ -2701,23 +2689,20 @@ noreturn void boot(char *config) {
     // Kill the mouse so no packets pile up.
     mouse_deinit();
 
-#if defined(__riscv)
-    init_riscv(config);
-#endif
-
     char *cmdline;
     {
         char *tmp = config_get_value(config, 0, "KERNEL_CMDLINE");
         if (!tmp) {
             tmp = config_get_value(config, 0, "CMDLINE");
         }
-        if (tmp) {
-            size_t len = strlen(tmp) + 1;
-            cmdline = ext_mem_alloc(len);
-            memcpy(cmdline, tmp, len);
-        } else {
-            cmdline = "";
+        if (tmp == NULL) {
+            tmp = "";
         }
+        // Copied even if empty, as a literal may lie above 4GiB with Limine's
+        // image, out of reach of the 32-bit pointers that some protocols take.
+        size_t len = strlen(tmp) + 1;
+        cmdline = ext_mem_alloc(len);
+        memcpy(cmdline, tmp, len);
     }
 
     char *proto = config_get_value(config, 0, "PROTOCOL");
@@ -2726,8 +2711,14 @@ noreturn void boot(char *config) {
     }
 
     if (!strcmp(proto, "limine")) {
+#if defined(__riscv)
+        init_riscv(config);
+#endif
         limine_load(config, cmdline);
     } else if (!strcmp(proto, "linux")) {
+#if defined(__riscv)
+        init_riscv(config);
+#endif
         linux_load(config, cmdline);
     } else if (!strcmp(proto, "multiboot1") || !strcmp(proto, "multiboot")) {
 #if defined(__x86_64__) || defined(__i386__)

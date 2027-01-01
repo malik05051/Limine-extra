@@ -8,7 +8,6 @@
 ; DL = Drive number
 ; ES = Buffer segment
 ; BX = Buffer offset
-; ECX = Byte count
 
 ; OUT:
 ; Carry if error
@@ -48,15 +47,13 @@ read_sectors:
     mov bp, 512
   .got_size:
 
-    ; ECX byte count to CX sector count
-    xchg ax, cx
-    shr ecx, 16
-    mov dx, cx
-    xor cx, cx
+    ; Some BIOSes clear CX in AH=48h. Count sectors from the last byte
+    ; of stage 2's load area so that a partial sector counts too.
+    mov ax, STAGE2_LOAD_MAX - 1
+    xor dx, dx
     div bp
-    test dx, dx
-    setnz cl
-    add cx, ax
+    xchg ax, cx
+    inc cx
 
     pop edx
     pop eax
@@ -79,8 +76,10 @@ read_sectors:
   .loop:
     mov ah, 0x42
 
+    push cx
     clc
     int 0x13
+    pop cx
     jc .done
 
     add word  [si+4], bp

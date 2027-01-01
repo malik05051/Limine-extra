@@ -8,14 +8,29 @@ AC_CONFIG_MACRO_DIRS([m4 autoconf-toolchain-helper])
 SRCDIR="$(cd "$srcdir" && pwd -P)"
 BUILDDIR="$(pwd -P)"
 
-# '&' otherwise yields an empty GNUmakefile with configure still exiting 0, and
-# '=' makes make recurse without bound. '*' and '?' work from make 3.82
-# onwards, but macOS still ships 3.81.
+# make or config.status misreads each of these. '*', '?', and '[' are patterns,
+# which can match another directory. A tab hides changes to headers.
 AC_MSG_CHECKING([whether the source and build directory paths are usable])
 TCH_PATH_CHARACTER([the source directory path], ["$SRCDIR"],
-    ['"' "'" ':' '`' '#' '$' '&' ';' '|' '=' newline], [move the source tree])
+    ['"' "'" '`' '\' '#' '$' '&' ':' ';' '|' '=' '*' '?' '@<:@' newline], [move the source tree])
 TCH_PATH_CHARACTER([the build directory path], ["$BUILDDIR"],
-    ["'" '%' ':' '#' '$' '&' ';' '|' '=' '*' '?' newline], [use a different build directory])
+    ["'" '\' '#' '$' '&' ':' ';' '|' '=' '%' '*' '?' '@<:@' tab newline], [use a different build directory])
+AC_MSG_RESULT([yes])
+
+# These may refer to each other. make would misread any other '$', a '#', or a
+# backslash at the end.
+AC_MSG_CHECKING([whether the install directories are usable])
+limine_refs='s/\${PACKAGE_TARNAME}//g'
+for limine_dir in prefix exec_prefix datarootdir bindir mandir docdir; do
+    eval "limine_path=\$$limine_dir"
+    limine_path="$(printf '%s/\n' "$limine_path" | sed "$limine_refs")"
+    TCH_PATH_CHARACTER([the install directory $limine_dir], ["$limine_path"], ['#' '$' newline],
+        [use a plain path, which may refer to \${prefix}, \${exec_prefix}, and \${datarootdir}])
+    AS_CASE([$limine_path], [*'\/'],
+        [AC_MSG_RESULT([no])
+         AC_MSG_ERROR([the install directory $limine_dir ends in a backslash; use a plain path])])
+    limine_refs="$limine_refs;s/\\\${$limine_dir}//g"
+done
 AC_MSG_RESULT([yes])
 
 AC_SUBST([SRCDIR])
@@ -49,6 +64,8 @@ AS_IF([test "x$werror_state" = "xyes"],
     [WERROR_FLAG="-Wno-error"])
 AC_SUBST([WERROR_FLAG])
 
+# AC_PROG_MKDIR_P and AC_PROG_INSTALL do not quote the path to install-sh.
+ac_install_sh='$(INSTALL_SH) -c'
 AC_PROG_MKDIR_P
 MKDIR_P="$(tch_rel2abs "$MKDIR_P")"
 AC_PROG_INSTALL
@@ -66,10 +83,6 @@ AS_IF([test "x$FIND_FOUND" != "xyes"],
 
 AC_ARG_VAR([STRIP], [strip command])
 TCH_GET_PROG([STRIP], [strip], [tool])
-
-AC_ARG_VAR([PYTHON3], [Python 3 command make check runs the checks with])
-TCH_GET_PROG([PYTHON3], [python3], [], [no-err])
-: "${PYTHON3:=python3}"
 
 AC_CHECK_HEADERS([stdio.h stdlib.h stdint.h stddef.h stdbool.h stdarg.h string.h errno.h inttypes.h limits.h time.h],
     [], [AC_MSG_ERROR([required header not found])])
@@ -162,6 +175,16 @@ LIMINE_PORT([UEFI_RISCV64], [limine-uefi-riscv64])
 LIMINE_ENABLE([uefi-loongarch64], [UEFI_LOONGARCH64], [enable building the loongarch64 UEFI port])
 LIMINE_PORT([UEFI_LOONGARCH64], [limine-uefi-loongarch64])
 
+# LIMINE_MTOOLS(what to do if it is missing)
+# Older releases cannot make limine-uefi-cd.bin or the disks of make check.
+AC_DEFUN([LIMINE_MTOOLS], [
+    AC_MSG_CHECKING([for the version of mtools])
+    limine_mtools="$(mformat --version 2>/dev/null |
+        $SED -n 's/^mformat (GNU mtools) \([[0-9.]]*\).*/\1/p')"
+    AC_MSG_RESULT([${limine_mtools:-none}])
+    AS_VERSION_COMPARE([${limine_mtools:-0}], [4.0.18], [$1])
+])
+
 # limine-uefi-cd.bin is a container for the UEFI ports' binaries, so without one
 # it would just be an empty filesystem.
 BUILD_ANY_UEFI="no"
@@ -181,16 +204,17 @@ AS_IF([test "x$BUILD_UEFI_CD" = "xyes"], [
          AC_MSG_ERROR([limine-uefi-cd.bin needs at least one UEFI port enabled])])
 ])
 AS_IF([test "x$BUILD_UEFI_CD" != "xno"], [
-    AC_CHECK_PROG([MTOOLS_FOUND], [mcopy], [yes])
-    AS_IF([test "x$MTOOLS_FOUND" != "xyes"], [
+    LIMINE_MTOOLS([
         AS_IF([test "x$BUILD_UEFI_CD" = "xyes"],
-            [AC_MSG_ERROR([mtools not found, install mtools to build limine-uefi-cd.bin])])
-        AC_MSG_WARN([mtools not found, install mtools to build limine-uefi-cd.bin])
+            [AC_MSG_ERROR([mtools 4.0.18 or later not found, install it to build limine-uefi-cd.bin])])
+        AC_MSG_WARN([mtools 4.0.18 or later not found, install it to build limine-uefi-cd.bin])
         BUILD_UEFI_CD="no"
     ])
 ])
 AC_SUBST([BUILD_UEFI_CD])
 
+LIMINE_ENABLE([tests], [TESTS], [enable make check and make lint (not in --enable-all)], ["no"])
+AC_SUBST([BUILD_TESTS])
 
 BORROWED_CFLAGS=""
 for cflag in $CFLAGS; do
@@ -215,12 +239,17 @@ TCH_TOOLCHAIN([CC_FOR_TARGET], [CFLAGS_FOR_TARGET], [LD_FOR_TARGET], [LDFLAGS_FO
     [OBJCOPY_FOR_TARGET OBJDUMP_FOR_TARGET READELF_FOR_TARGET], [ELF])
 AS_IF([test "x$NEED_NASM" = "xyes"], [
     TCH_GET_PROG([NASM], [nasm])
-    # nasm before 2.12.02 rejects the warnings that the build turns off.
-    TCH_TOOL([NASM], [Limine], [NASM 2.12.02])
+    # With nasm 2.12.02, GNU ld mixes debug relocations into Limine's own, and
+    # 2.13 and 2.13.01 warn of negative values without a cause.
+    TCH_TOOL([NASM], [Limine], [NASM 2.13.02])
 ])
 # The oldest versions that the build and its dependencies work with.
 TCH_COMPILER_VERSION([Limine], [5])
 LIMINE_PORTS_FLAGS
+
+AC_ARG_VAR([PYTHON], [Python 3 command for make check and make lint])
+AS_IF([test "x$BUILD_TESTS" = "xyes"], [LIMINE_TESTS])
+: "${PYTHON:=python3}"
 
 LIMINE_COPYRIGHT=$($GREP Copyright "$SRCDIR/COPYING")
 AC_SUBST([LIMINE_COPYRIGHT])

@@ -7,10 +7,11 @@
 
 In order to build Limine, the following programs have to be installed:
 common UNIX tools (also known as `coreutils`),
-`GNU make`, `grep`, `sed`, `find`, `awk`, `nasm` (necessary to build the x86
-ports), `mtools` (optional, necessary to build `limine-uefi-cd.bin`).
-Furthermore, `gcc` or `llvm/clang` must also be installed, alongside
-the respective binutils.
+`GNU make` 3.81 or later, `grep`, `sed`, `find`, `awk`, `nasm` 2.13.02 or later
+(necessary to build the x86 ports), `mtools` 4.0.18 or later (optional,
+necessary to build `limine-uefi-cd.bin`).
+Furthermore, `gcc` 5 or later, or `llvm/clang` 10 or later, must also be
+installed, alongside the respective binutils.
 
 ## Configure
 
@@ -20,8 +21,8 @@ directly.
 
 If checking out from the repository, run `./bootstrap` first in order to
 download the necessary [dependencies](3RDPARTY.md) and generate the configure
-script (`git`, `patch`, `GNU autoconf` 2.64 or later and `GNU automake` 1.13
-or later required).
+script (`git` 2.6 or later, `patch`, `GNU autoconf` 2.64 or later, and
+`GNU automake` 1.13 or later required).
 
 `./configure` takes arguments and environment variables; for more information
 on these, run `./configure --help`.
@@ -48,23 +49,35 @@ terminal or over SSH, and they need no root privileges.
 
 ### Check prerequisites
 
-Besides what building Limine needs, the checks need:
-- `python3`, or the command `PYTHON3` names when given to `configure` or
-  `make check`;
-- QEMU 9.2 or later, though before 10.0 the TPM checks skip loongarch64:
-  `qemu-system-x86_64` for the BIOS, IA-32 UEFI, and x86-64 UEFI ports, and
-  `qemu-system-aarch64`, `qemu-system-riscv64`, and `qemu-system-loongarch64`
-  for the other UEFI ports;
-- `mtools` and `xorriso`, which make the disk and CD images;
-- `swtpm`, for the TPM checks; and `openssl`, for the Secure Boot keys and
-  signatures;
-- `curl`, `gunzip`, and `tar`, to download and unpack the UEFI firmware;
-- `ps`, to find the `-j` option `make check` was run with;
+The checks need a tree configured with `--enable-tests`, which `--enable-all`
+does not turn on. Besides what building Limine needs, they need:
+- Python 3.8 or later;
+- `mtools` 4.0.18 or later;
+- QEMU 9.2 or later, for each enabled port: `qemu-system-x86_64` for the BIOS,
+  IA-32 UEFI, and x86-64 UEFI ports, and `qemu-system-aarch64`,
+  `qemu-system-riscv64`, and `qemu-system-loongarch64` for the other UEFI
+  ports.
+
+These are optional, and checks that need a missing one are skipped:
+- `xorriso`, for the CD images;
+- `swtpm`, for the TPM checks;
+- `openssl`, for the Secure Boot checks;
+- a QEMU that can emulate confidential computing guests, which a stock one
+  cannot, for the checks that boot them. The `LIMINE_CHECK_CC_QEMU`
+  environment variable, if set, takes the place of `qemu-system-` in the names
+  of its executables (e.g. `/opt/qemu/bin/qemu-system-`), and the checks of
+  guests that these cannot run then fail;
+- `git`, for the checks of commit messages and code style.
+
+`make check` also runs:
+- `curl`, `gunzip`, `tar`, and one of `sha256sum`, `sha256`, and `shasum`, to
+  fetch the UEFI firmware, unless `--ovmfdir` gives it;
+- `ps`, with GNU make older than 4.2;
 - for coverage reports, `clang`, `llvm-objdump`, `llvm-symbolizer`,
   `llvm-profdata`, and `llvm-cov`.
 
 The kernels and other programs the checks boot are built with the toolchain
-that builds Limine.
+that builds Limine. Checks of what it does not support are skipped.
 
 ### Running the checks
 
@@ -75,11 +88,11 @@ make check    # (or gmake where applicable)
 
 This builds Limine and the programs the checks boot, and runs every check on
 every port the build enabled, as many at a time as `make`'s `-j` option asks
-for, as in `make check -j8`, or one at a time without it. Checks that boot a
-CD or PXE image the build was not configured to make are skipped. The UEFI
-ports boot the firmware from https://github.com/osdev0/edk2-ovmf-stable-bins,
-which the first `make check` downloads into the `edk2-ovmf-bins` directory;
-delete that directory to have the next one download the latest release.
+for, as in `make check -j8`, or one at a time without it. A `-j` without a
+number runs all of them at once. Checks that boot a CD or PXE image the build
+was not configured to make are skipped. The UEFI ports boot the firmware from
+https://github.com/osdev0/edk2-ovmf-stable-bins, which `make check` downloads
+into the `edk2-ovmf-bins` directory if needed.
 
 A line is printed for each check as it finishes. The results go to the
 `checks-results` directory: a directory for each check and port, with its

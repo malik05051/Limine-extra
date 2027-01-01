@@ -38,13 +38,24 @@ def probe_report(t, m, timeout=60):
     return t.kernel_report(m, timeout=timeout, begin='B EFIPROBE')
 
 
+@check(ports=UEFI_PORTS, tags=['chainload', 'tpm'])
+def efi_probe_reads_tpm(t):
+    from cases.tpm import events, tpm_boot
+    config = 'timeout: 0\n' + entry('Probe', protocol='efi', path='boot():/probe.efi', cmdline='readtpm')
+    m = tpm_boot(t, config, {'/probe.efi': probe(t)})
+    report = probe_report(t, m, timeout=120)
+    t.expect_eq(report.int('tpm.truncated'), 0, 'complete firmware log')
+    t.require(events(report), 'firmware recorded events')
+    t.expect_eq(report['tpm.pcr.8'], '00' * 32, 'unextended SHA-256 PCR read from the TPM')
+
+
 @check(ports=UEFI_PORTS, tags=['chainload'])
-def efi_chainload(t):
+def efi_chainload(t, **machine):
     """An EFI image runs with the cmdline as its load options, the partition
     as its device, and its path from that device's root."""
     config = 'timeout: 0\n' + entry('Probe', protocol='efi', path='boot():/EFI/probe/probe.efi',
                                     cmdline='name:first info')
-    m, disk = boot_config(t, config, {'/EFI/probe/probe.efi': probe(t)})
+    m, disk = boot_config(t, config, {'/EFI/probe/probe.efi': probe(t)}, **machine)
     r = probe_report(t, m)
     t.expect_eq(r['options'], 'name:first info', 'load options carry the cmdline')
     t.expect_eq(r.int('options_size'), (len('name:first info') + 1) * 2, 'load options size (UTF-16, terminated)')
@@ -256,7 +267,7 @@ def bios_disks(t):
     return d2, d3, marker
 
 
-def boot_bios_chainload(t, entry_opts, protocol='bios', boot_iso=False):
+def boot_bios_chainload(t, entry_opts, protocol='bios', boot_iso=False, part_signature=0):
     d2, d3, marker = bios_disks(t)
     config = 'timeout: 0\n' + entry('Chain', protocol=protocol, extra=entry_opts)
     tree = Tree()
@@ -268,7 +279,9 @@ def boot_bios_chainload(t, entry_opts, protocol='bios', boot_iso=False):
         drives = [Drive(t.path('d1.img')), Drive(t.path('d2.img')), Drive(t.path('d3.img')),
                   Drive(iso.path, media='cdrom', bootindex=0)]
     else:
-        d1 = t.boot_disk(tree, extra_parts=[Part(size_mb=4, fs=Raw(bootrec(t, 'D1P2')), type='83')])
+        record = bytearray(bootrec(t, 'D1P2'))
+        record[440:444] = part_signature.to_bytes(4, 'little')
+        d1 = t.boot_disk(tree, mbr_id=0x11223344, extra_parts=[Part(size_mb=4, fs=Raw(record), type='83')])
         drives = [Drive(d1.path, bootindex=0), Drive(t.path('d2.img'), bootindex=1),
                   Drive(t.path('d3.img'), bootindex=2)]
     m = t.machine(drives=drives)
@@ -417,6 +430,10 @@ def bios_chainload_by_id(t):
     m, *_ = boot_bios_chainload(t, 'drive: 1\nmbr_id: 1234abcd\npartition: 1')
     r = bootrec_report(t, m)
     t.expect_eq(r['name'], 'D2P1____', 'mbr_id overrides drive')
+    m.stop()
+    m, *_ = boot_bios_chainload(t, 'mbr_id: 1234abcd\npartition: 2', part_signature=0x1234abcd)
+    r = bootrec_report(t, m)
+    t.expect_eq(r['name'], 'D2P2____', 'mbr_id ignores the matching bytes in a partition boot record')
     m.stop()
     m, d2, d3, _ = boot_bios_chainload(t, 'gpt_uuid: 5d1a8e0c-6a3f-4c8b-9e21-0123456789ab\npartition: 1')
     r = bootrec_report(t, m)

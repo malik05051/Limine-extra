@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdnoreturn.h>
@@ -18,6 +19,7 @@
 #include <lib/print.h>
 #include <fs/file.h>
 #include <lib/elf.h>
+#include <mm/efi_pt.h>
 #include <mm/pmm.h>
 #include <menu.h>
 #include <pxe/pxe.h>
@@ -49,6 +51,11 @@ noreturn void uefi_entry(efi_handle image_handle, struct efi_system_table *syste
     init_memmap();
 
     term_fallback();
+
+#if defined(__x86_64__)
+    efi_pt_check_marks();
+    efi_pt_map_all();
+#endif
 
     status = gBS->set_watchdog_timer(0, 0x10000, 0, NULL);
     if (status) {
@@ -88,7 +95,10 @@ noreturn void uefi_entry(efi_handle image_handle, struct efi_system_table *syste
             size_t sm_size = sizeof(setup_mode);
             efi_status sm_status = gRT->get_variable(L"SetupMode", &global_variable, NULL, &sm_size, &setup_mode);
             if (sm_status != EFI_SUCCESS || setup_mode == 0) {
-                secure_boot_active = true;
+                misc_firmware_secure_boot = true;
+                // Only an enrolled config checksum has Limine enforce it
+                // (USAGE.md).
+                secure_boot_active = config_checksum_enrolled();
             }
         }
     }

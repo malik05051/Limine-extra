@@ -1,9 +1,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <mm/efi_pt.h>
 #include <mm/pmm.h>
+#include <sys/cc.h>
+#include <sys/cpu.h>
 #include <sys/e820.h>
 #include <lib/acpi.h>
+#include <lib/fdt.h>
 #include <lib/misc.h>
 #include <lib/libc.h>
 #include <lib/print.h>
@@ -19,6 +23,69 @@ extern symbol bss_end;
 
 bool allocations_disallowed = true;
 
+uint32_t pmm_kept_memory_type = MEMMAP_RESERVED;
+
+struct reserved_range {
+    uint64_t base;
+    uint64_t top;
+};
+
+#define RESERVED_RANGES_PER_PAGE ((size_t)(4096 / sizeof(struct reserved_range)))
+
+static struct reserved_range *reserved_ranges = NULL;
+static size_t reserved_ranges_count = 0;
+
+static void reserve_again(uint64_t base, uint64_t top);
+
+#if defined(BIOS)
+static uint64_t rom_memory_base = 0;
+static uint64_t rom_memory_length = 0;
+
+// Option ROMs and PXE stacks take memory below the EBDA too, and lower 40:13h
+// for it (PXE 2.1, 4.4.6), whatever E820 says.
+static void reserve_rom_memory(uint64_t loader_top, bool booted_from_pxe) {
+    uint64_t free_base_memory = (uint64_t)mminw(0x413) * 1024;
+
+    // The BIOS gives no size, which leaves the EBDA to go by.
+    if (free_base_memory == 0) {
+        return;
+    }
+
+    if (free_base_memory < loader_top) {
+        panic(
+            false, "The BIOS reports %uKiB of free base memory, %uKiB are needed",
+            (uint32_t)(free_base_memory / 1024), (uint32_t)(loader_top / 1024)
+        );
+    }
+
+    uint64_t base = ALIGN_DOWN(free_base_memory, 4096);
+    uint64_t top = ALIGN_DOWN((uint64_t)EBDA, 4096);
+
+    // E820 may leave out part of it itself, so what is usable is sought.
+    for (size_t i = 0; i < memmap_entries; i++) {
+        uint64_t entry_top = CHECKED_ADD(memmap[i].base, memmap[i].length, continue);
+        uint64_t piece_base = MAX(base, memmap[i].base);
+        uint64_t piece_top = MIN(top, entry_top);
+
+        if (memmap[i].type != MEMMAP_USABLE || piece_base >= piece_top) {
+            continue;
+        }
+
+        memmap_alloc_range(
+            piece_base, piece_top - piece_base, MEMMAP_RESERVED, MEMMAP_USABLE, true, false, false
+        );
+        // A PXE boot loads through a stack that runs from there.
+        if (piece_base == base && !booted_from_pxe) {
+            rom_memory_base = piece_base;
+            rom_memory_length = piece_top - piece_base;
+        }
+
+        // This moves entries, so start over.
+        i = (size_t)-1;
+    }
+}
+#endif
+
 void *conv_mem_alloc(uint64_t count) {
     static uint64_t base = 4096;
 
@@ -32,8 +99,29 @@ void *conv_mem_alloc(uint64_t count) {
     count = ALIGN_UP(count, 4096, panic(false, "Alignment overflow"));
 
     for (;;) {
-        if (base + count > 0x100000)
+        if (base + count > 0x100000) {
+#if defined(BIOS)
+            // Nothing else is left, and the ROM may be done with its memory.
+            if (rom_memory_length != 0) {
+                memmap_alloc_range(
+                    rom_memory_base, rom_memory_length, MEMMAP_USABLE, MEMMAP_RESERVED, true,
+                    false, false
+                );
+                reserve_again(rom_memory_base, rom_memory_base + rom_memory_length);
+                base = rom_memory_base;
+                rom_memory_length = 0;
+                continue;
+            }
+#endif
             panic(false, "Conventional memory allocation failed");
+        }
+
+        // Some BIOSes fail a disk transfer that crosses a 64KiB boundary (Ralf
+        // Brown's Interrupt List 61, INT 13h error 09h).
+        if (count <= 0x10000 && base / 0x10000 != (base + count - 1) / 0x10000) {
+            base = ALIGN_UP(base, 0x10000, panic(false, "Alignment overflow"));
+            continue;
+        }
 
         if (memmap_alloc_range(base, count, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE, false, false, false)) {
             void *ret = (void *)(uintptr_t)base;
@@ -288,7 +376,7 @@ struct memmap_entry *get_memmap(size_t *entries) {
 }
 
 #if defined(BIOS)
-void init_memmap(void) {
+void init_memmap(bool booted_from_pxe) {
     for (size_t i = 0; i < e820_entries; i++) {
         if (memmap_entries == memmap_max_entries) {
             panic(false, "Memory map exhausted.");
@@ -315,11 +403,16 @@ void init_memmap(void) {
         memmap_entries++;
     }
 
-    pmm_sanitise_entries(memmap, &memmap_entries, false);
+    // E820 entries need not be whole pages, but allocations from them are.
+    pmm_sanitise_entries(memmap, &memmap_entries, true);
 
     // Allocate bootloader itself
-    memmap_alloc_range(4096,
-        ALIGN_UP((uintptr_t)bss_end, 4096, panic(false, "Alignment overflow")) - 4096, MEMMAP_BOOTLOADER_RECLAIMABLE, 0, true, false, false);
+    uint64_t loader_top = ALIGN_UP((uintptr_t)bss_end, 4096, panic(false, "Alignment overflow"));
+    memmap_alloc_range(
+        4096, loader_top - 4096, MEMMAP_BOOTLOADER_RECLAIMABLE, 0, true, false, false
+    );
+
+    reserve_rom_memory(loader_top, booted_from_pxe);
 
     pmm_sanitise_entries(memmap, &memmap_entries, false);
 
@@ -792,6 +885,11 @@ void init_memmap(void) {
             case EFI_LOADER_DATA:
             case EFI_BOOT_SERVICES_CODE:
             case EFI_BOOT_SERVICES_DATA:
+#if defined(__x86_64__)
+            // efi_leave_boot_services() reserves what the firmware does not
+            // accept.
+            case EFI_UNACCEPTED_MEMORY_TYPE:
+#endif
                 our_type = MEMMAP_EFI_RECLAIMABLE; break;
             case EFI_ACPI_RECLAIM_MEMORY:
                 our_type = MEMMAP_ACPI_RECLAIMABLE; break;
@@ -816,6 +914,23 @@ void init_memmap(void) {
     }
 
     pmm_sanitise_entries(memmap, &memmap_entries, false);
+
+#if defined(__x86_64__)
+    // Any access to the SVSM's memory stops the guest.
+    uint64_t svsm_base, svsm_top;
+    cc_svsm_memory(&svsm_base, &svsm_top);
+    if (svsm_base < svsm_top) {
+        memmap_alloc_range_in(
+            memmap, &memmap_entries, svsm_base, svsm_top - svsm_base, MEMMAP_RESERVED, 0, true,
+            false, true
+        );
+    }
+#endif
+
+    // Without no-map, firmware lists it as boot services data (Devicetree
+    // Specification v0.4, 3.5.4), which kernels get, and not all firmware
+    // lists it.
+    fdt_reserve_firmware_memory();
 
     // Page 0 sits at the null pointer and must never be handed out. Left to
     // the firmware, it still reaches kernels, typed by the final EFI memory map.
@@ -960,14 +1075,91 @@ static void pmm_reclaim_uefi_mem(struct memmap_entry *m, size_t *_count, bool ra
     *_count = count;
 }
 
+#if defined(__x86_64__)
+static void pmm_reread_uefi_memmap(void) {
+    size_t room = 0;
+
+    for (;;) {
+        size_t key;
+        efi_mmap_size = room;
+        efi_status status = gBS->get_memory_map(
+            &efi_mmap_size, efi_mmap, &key, &efi_desc_size, &efi_desc_ver
+        );
+        if (status == EFI_SUCCESS) {
+            return;
+        }
+
+        if (status == EFI_BUFFER_TOO_SMALL) {
+            // Allocating the buffer may add entries.
+            room = efi_mmap_size + 4096;
+            gBS->free_pool(efi_mmap);
+            status = gBS->allocate_pool(EFI_LOADER_DATA, room, (void **)&efi_mmap);
+        }
+        if (status != EFI_SUCCESS) {
+            panic(false, "pmm: Failed to read the memory map (%X)", (uint64_t)status);
+        }
+    }
+}
+
+const struct efi_memory_descriptor *pmm_find_uefi_memory(uint64_t address, uint64_t *top) {
+    const struct efi_memory_descriptor *found = NULL;
+
+    for (size_t offset = 0; offset < efi_mmap_size; offset += efi_desc_size) {
+        const struct efi_memory_descriptor *entry = (const void *)efi_mmap + offset;
+        uint64_t entry_base = entry->physical_start;
+        uint64_t entry_top = entry_base + entry->number_of_pages * PAGE_SIZE;
+
+        if (address >= entry_base && address < entry_top) {
+            found = entry;
+            *top = MIN(*top, entry_top);
+        } else if (address < entry_base) {
+            *top = MIN(*top, entry_base);
+        }
+    }
+
+    return found;
+}
+
+bool pmm_is_free(uint64_t base, uint64_t top) {
+    while (base < top) {
+        uint64_t next = top;
+        const struct efi_memory_descriptor *entry = pmm_find_uefi_memory(base, &next);
+        if (entry == NULL) {
+            return false;
+        }
+
+        uint64_t run_base, run_top;
+        if (entry->type != EFI_CONVENTIONAL_MEMORY && entry->type != EFI_UNACCEPTED_MEMORY_TYPE
+         && pmm_first_unclaimed(base, next, &run_base, &run_top)) {
+            return false;
+        }
+        base = next;
+    }
+    return true;
+}
+#endif
+
 void pmm_release_uefi_mem(void) {
     efi_status status;
+
+#if defined(__x86_64__)
+    pmm_reread_uefi_memmap();
+    efi_pt_unmap_all();
+#endif
 
     for (size_t i = 0; i < untouched_memmap_entries; i++) {
         if (untouched_memmap[i].type != MEMMAP_USABLE
          && untouched_memmap[i].type != MEMMAP_BOOTLOADER_RECLAIMABLE) {
             continue;
         }
+
+#if defined(__i386__)
+        // init_memmap() leaves memory above 4GiB unclaimed.
+        uint64_t top = CHECKED_ADD(untouched_memmap[i].base, untouched_memmap[i].length, continue);
+        if (top > 0x100000000) {
+            continue;
+        }
+#endif
 
         status = gBS->free_pages(untouched_memmap[i].base, untouched_memmap[i].length / 4096);
 
@@ -1029,6 +1221,7 @@ void pmm_free(void *ptr, uint64_t count) {
     if (allocations_disallowed)
         panic(false, "Memory allocations disallowed");
     memmap_alloc_range((uintptr_t)ptr, count, MEMMAP_USABLE, 0, false, false, true);
+    reserve_again((uintptr_t)ptr, (uintptr_t)ptr + count);
 }
 
 void *pmm_realloc(void *old_ptr, uint64_t old_size, uint64_t new_size) {
@@ -1087,9 +1280,15 @@ static void *ext_mem_alloc_impl(uint64_t count, uint32_t type, size_t alignment,
         panic(false, "Memory allocations disallowed");
 
 #if defined(__x86_64__) || defined(__i386__)
-    // Try below 4GiB first to avoid relying on firmware identity-mapping
-    // memory above 4GiB (some buggy UEFI implementations don't).
+    // On IA-32, each access above 4GiB has to switch page tables, so that
+    // comes last. So it does on x86-64 for EFI images, the only reserved
+    // allocations, as the firmware may map nothing there.
     uint64_t limit = 0x100000000;
+#if defined(__x86_64__)
+    if (allow_high_allocs && type != MEMMAP_RESERVED) {
+        limit = UINT64_MAX;
+    }
+#endif
 
 again:
 #else
@@ -1136,8 +1335,11 @@ retry:
 #endif
         ret = (void *)(size_t)alloc_base;
 
-        // Zero out allocated space
-        memset(ret, 0, count);
+        // Zero out allocated space, but for what is left to the firmware,
+        // which need not map it (UEFI 2.11 section 2.3.4).
+        if (type != MEMMAP_EFI_RECLAIMABLE) {
+            memset(ret, 0, count);
+        }
 #if defined(__i386__)
         } else {
             static uint64_t above64_ret;
@@ -1428,4 +1630,67 @@ bool memmap_alloc_range(uint64_t base, uint64_t length, uint32_t type, uint32_t 
 #endif
 
     return memmap_alloc_range_in(memmap, &memmap_entries, base, length, type, overlay_type, do_panic, simulation, new_entry);
+}
+
+// Reserves what is free of a range, and gives what is allocated the type
+// used_type.
+static void retype_range(uint64_t base, uint64_t top, uint32_t used_type) {
+    for (size_t i = 0; i < memmap_entries; i++) {
+        uint32_t type = memmap[i].type;
+        uint32_t new_type;
+        if (type == MEMMAP_USABLE || type == MEMMAP_EFI_RECLAIMABLE) {
+            new_type = MEMMAP_RESERVED;
+        } else if (type == MEMMAP_BOOTLOADER_RECLAIMABLE && used_type != type) {
+            new_type = used_type;
+        } else {
+            continue;
+        }
+
+        uint64_t entry_top = CHECKED_ADD(memmap[i].base, memmap[i].length, continue);
+        uint64_t piece_base = MAX(memmap[i].base, base);
+        uint64_t piece_top = MIN(entry_top, top);
+        if (piece_base >= piece_top) {
+            continue;
+        }
+
+        // Not through memmap_alloc_range(), which would claim it.
+        uint64_t length = piece_top - piece_base;
+        memmap_alloc_range_in(
+            memmap, &memmap_entries, piece_base, length, new_type, type, true, false, false
+        );
+        // This moves entries, so start over.
+        i = (size_t)-1;
+    }
+}
+
+// For memory that was just made usable.
+static void reserve_again(uint64_t base, uint64_t top) {
+    for (size_t i = 0; i < reserved_ranges_count; i++) {
+        const struct reserved_range *range = &reserved_ranges[i];
+        if (range->base < top && range->top > base) {
+            retype_range(range->base, range->top, MEMMAP_BOOTLOADER_RECLAIMABLE);
+        }
+    }
+}
+
+void pmm_reserve_range(uint64_t base, uint64_t top) {
+    base = ALIGN_DOWN(base, (uint64_t)PAGE_SIZE);
+    top = ALIGN_UP(top, (uint64_t)PAGE_SIZE, return);
+    retype_range(base, top, MEMMAP_BOOTLOADER_RECLAIMABLE);
+
+    // Nothing that init_memmap() reserves is allocated, to be freed later.
+    if (allocations_disallowed) {
+        return;
+    }
+    if (reserved_ranges_count % RESERVED_RANGES_PER_PAGE == 0) {
+        size_t size = reserved_ranges_count * sizeof(struct reserved_range);
+        reserved_ranges = pmm_realloc(reserved_ranges, size, size + PAGE_SIZE);
+    }
+    reserved_ranges[reserved_ranges_count++] = (struct reserved_range){ base, top };
+}
+
+void pmm_retype_reserved_ranges(void) {
+    for (size_t i = 0; i < reserved_ranges_count; i++) {
+        retype_range(reserved_ranges[i].base, reserved_ranges[i].top, pmm_kept_memory_type);
+    }
 }

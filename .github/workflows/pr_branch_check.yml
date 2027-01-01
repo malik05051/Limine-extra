@@ -2,6 +2,8 @@ name: Check that the PR is targetting the default branch
 
 on: [ pull_request ]
 
+permissions: {}
+
 jobs:
   pr_branch_check:
     name: Check that the PR is targetting the default branch

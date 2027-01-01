@@ -1,11 +1,12 @@
 import glob
 import os
+import shlex
 import struct
 import subprocess
 
 from harness.api import check
 from harness.elf import ElfFile
-from harness.env import SRCDIR, which
+from harness.env import SRCDIR
 
 # What the build makes of Limine's own sources, read from the objects it
 # leaves: what a link or a boot only shows where the layout exposes it.
@@ -76,14 +77,14 @@ def riscv_words(code):
 @check(ports=['uefi-riscv64'], tags=['build'])
 def build_riscv_cbo_flush(t):
     """The framebuffer flush, which is encoded by hand as no toolchain before
-    Zicbom can assemble it, is what Clang makes of cbo.flush (a0), a0 being
-    where the compiler is told to put each address."""
+    Zicbom can assemble it, is what a newer one makes of cbo.flush (a0), a0
+    being where the compiler is told to put each address."""
+    cc = shlex.split(os.environ['CC_FOR_TARGET']) + shlex.split(os.environ['TEST_RISCV64_CFLAGS'])
     ref = t.path('cbo.o')
-    res = subprocess.run([which('clang'), '--target=riscv64-unknown-none-elf',
-                          '-march=rv64i_zicbom', '-c', '-x', 'assembler', '-', '-o', ref],
-                         input=b'cbo.flush (a0)\n', stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT)
-    t.require(res.returncode == 0, f'clang: {res.stdout.decode(errors="replace")}')
+    res = subprocess.run([*cc, '-march=rv64i_zicbom', '-c', '-x', 'assembler-with-cpp', '-', '-o', ref],
+                         input=b'cbo.flush (a0)\n', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if res.returncode != 0:
+        t.skip(f'{cc[0]} cannot assemble cbo.flush')
     want = section_bytes(ref, '.text')
     t.require(len(want) == 4, f'cbo.flush (a0) assembled to {want.hex()}')
     obj = os.path.join(os.path.dirname(t.env.limine_elf(t.port.name)), 'common', 'lib', 'fb.o')
@@ -104,10 +105,25 @@ def build_relocator_unprotected(t):
     arch = PICOEFI_ARCH[t.port.name]
     builddir = os.path.dirname(t.env.limine_elf(t.port.name))
     obj = os.path.join(builddir, 'picoefi', 'src', arch, 'reloc.o')
-    res = subprocess.run([which('llvm-readelf'), '-rsW', obj], stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT)
-    out = res.stdout.decode(errors='replace')
-    t.require(res.returncode == 0, f'llvm-readelf: {out}')
-    t.check('__stack_chk' not in out,
-            'the relocator uses the stack protector: ' +
-            '; '.join(line.strip() for line in out.splitlines() if '__stack_chk' in line))
+    with open(obj, 'rb') as f:
+        symbols = ElfFile(f.read()).symbols()
+    t.require('picoefi_relocate' in symbols, f'no picoefi_relocate in the relocator: {sorted(symbols)}')
+    t.expect_eq([name for name in symbols if name.startswith('__stack_chk')], [],
+                'stack protector symbols in the relocator')
+
+
+@check(tags=['build'])
+def build_rewind_state_outside(t):
+    """The menu's rewind does not save and restore its own variables."""
+    with open(t.env.limine_elf(t.port.name), 'rb') as f:
+        sym = ElfFile(f.read()).symbols()
+    bounds = [('data_begin', 'data_end')]
+    if t.port.firmware == 'bios':
+        bounds += [('s2_data_begin', 's2_data_end'), ('bss_begin', 'bss_end')]
+    state = sorted(name for name in sym if name.startswith('rewound_'))
+    t.require({'rewound_memmap', 'rewound_memmap_entries', 'rewound_data'} <= set(state),
+              f'the variables of the rewind found: {state}')
+    for name in state:
+        for begin, end in bounds:
+            t.check(not sym[begin][0] <= sym[name][0] < sym[end][0],
+                    f'{name} at {sym[name][0]:#x} lies between {begin} and {end}')

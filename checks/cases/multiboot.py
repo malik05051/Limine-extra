@@ -1,6 +1,7 @@
 import struct
 
 from harness.api import check
+from harness.elf import ElfFile
 from harness.media import HostFile, Tree
 from harness.ports import X86_PORTS, Drive
 from harness.report import Report, fnv1a, unescape
@@ -37,17 +38,18 @@ def elf_sections(data):
     return {'shentsize': shentsize, 'shnum': shnum, 'shstrndx': shstrndx, 'sections': out}
 
 
-def boot_mb1(t, kernel, cmdline='mb1 command line', modules=(), extra='', protocol='multiboot1', **machine):
+def boot_mb1(t, kernel, cmdline='mb1 command line', modules=(), extra='', protocol='multiboot1',
+             globals_='timeout: 0\n', disk_kwargs=None, **machine):
     tree = Tree()
     tree.add('/boot/kernel', kernel)
     mods = []
     for path, data, string in modules:
         tree.add(path, data)
         mods.append((f'boot():{path}', string))
-    config = 'timeout: 0\n' + entry('MB1', protocol=protocol, path='boot():/boot/kernel', cmdline=cmdline,
-                                    modules=mods, extra=extra)
+    config = globals_ + entry('MB1', protocol=protocol, path='boot():/boot/kernel', cmdline=cmdline,
+                              modules=mods, extra=extra)
     t.limine_files(config, tree)
-    return t.boot(t.boot_disk(tree), **machine)
+    return t.boot(t.boot_disk(tree, **(disk_kwargs or {})), **machine)
 
 
 def mb1_report(t, m, begin='B MB1-TEST'):
@@ -198,12 +200,12 @@ def mb1_elf(t):
 def mb1_elf64_container(t):
     """[intent] The same 32-bit kernel in an ELF64 file loads too; its
     section headers are passed in their 64-bit form."""
-    path = mb1_kernel(t, 'elf', 'kernel64.elf')
-    m = boot_mb1(t, HostFile(path), cmdline='', modules=[])
+    path = mb1_kernel(t)
+    data = ElfFile(read(path)).as_elf64()
+    m = boot_mb1(t, data, cmdline='', modules=[])
     r = mb1_report(t, m)
     check_machine_state(t, r)
-    data = open(path, 'rb').read()
-    check_mbi(t, r, '', [], kernel_range(mb1_kernel(t)), elf=data)
+    check_mbi(t, r, '', [], kernel_range(path), elf=data)
     t.expect_eq(h(r, 'elf.size'), 64, 'ELF64 section headers')
 
 
@@ -382,8 +384,6 @@ def mb1_errors(t):
         (patched(base, fields, None, None, KERNEL_BASE - 1), 'multiboot1: Load end address less than load address'),
         (patched(base, fields, None, None, KERNEL_BASE + 0x100, KERNEL_BASE + 0x80),
          'multiboot1: Illegal bss end address'),
-        (patched(base, fields, None, None, KERNEL_BASE + len(base) + 4),
-         'multiboot1: load_src + load_size exceeds kernel file size'),
         (patched(base, fields, None, None, None, None, KERNEL_BASE + len(base) + 0x1000),
          'multiboot1: Entry point is outside the executable'),
         (patched(base, fields, 0xf0000000 + hdr, 0xf0000000, 0, 0, 0xf0000000),
@@ -688,16 +688,20 @@ def mb2_no_video_request(t):
 
 @check(ports=X86_PORTS, tags=['multiboot2'])
 def mb2_efi_boot_services(t):
-    """[intent] Limine always terminates boot services: an optional EFI boot
-    services tag is passed over, a required one refused."""
-    m = boot_mb2(t, HostFile(mb2_kernel(t, 'efibs')))
-    r = mb2_report(t, m)
-    check_mb2_machine_state(t, r)
-    m.stop()
-    m = boot_mb2(t, HostFile(mb2_kernel(t, 'efibsreq')))
-    msg, _ = wait_panic(t, m)
-    t.expect_eq(msg, 'multiboot2: EFI_BS tag is required but not supported', 'required EFI boot services tag')
-    m.stop()
+    """[intent] Limine always terminates boot services: on UEFI an optional EFI
+    boot services tag is passed over with a warning, and a required one
+    refused; BIOS has none, so both are passed over without a word [user]."""
+    for variant in ('efibs', 'efibsreq'):
+        m = boot_mb2(t, HostFile(mb2_kernel(t, variant)), globals_='timeout: 0\nserial: yes\n')
+        if t.port.is_uefi and variant == 'efibsreq':
+            msg, _ = wait_panic(t, m)
+            t.expect_eq(msg, 'multiboot2: EFI_BS tag is required but not supported', 'required EFI boot services tag')
+        else:
+            check_mb2_machine_state(t, mb2_report(t, m))
+            text = t.serial_plain(m)
+            t.check('multiboot2: Loading executable' in text, f'{variant}: messages on the serial line')
+            t.expect_eq('EFI_BS' in text, t.port.is_uefi, f'{variant}: a warning')
+        m.stop()
     # The EFI entry address tags mean nothing without boot services kept, so
     # even required ones are passed over.
     data = bytearray(open(mb2_kernel(t, 'efibs'), 'rb').read())
@@ -785,8 +789,6 @@ def mb2_errors(t):
         (patched(base, addr + 8, None, None, KERNEL_BASE - 1), 'multiboot2: Load end address less than load address'),
         (patched(base, addr + 8, None, None, KERNEL_BASE + 0x100, KERNEL_BASE + 0x80),
          'multiboot2: Illegal bss end address'),
-        (patched(base, addr + 8, None, None, KERNEL_BASE + len(base) + 8),
-         'multiboot2: load_src + load_size exceeds kernel file size'),
         # The entry address tag made an optional one Limine does not know.
         (patched(base, entry_tag, 0x18000), 'multiboot2: Using address tag but entry address tag missing'),
         (patched(base, entry_tag + 8, KERNEL_BASE + len(base) + 0x1000),
@@ -807,4 +809,49 @@ def mb2_errors(t):
         m = t.boot(t.boot_disk(tree))
         msg, _ = wait_panic(t, m)
         t.expect_eq(msg, message, message)
+        m.stop()
+
+
+@check(ports=X86_PORTS, tags=['multiboot1', 'multiboot2'])
+def mb_load_end_past_file(t):
+    """[user] A flat image whose load_end_addr lies past the last byte of its
+    file, at the end of a page or of the bss, is loaded with zeroes for what
+    the file does not hold."""
+    for protocol, kernel, header, field, boot, report in (
+            ('multiboot1', mb1_kernel, struct.pack('<I', 0x1badb002), 20, boot_mb1, mb1_report),
+            ('multiboot2', mb2_kernel, struct.pack('<HHI', 2, 0, 24), 16, boot_mb2, mb2_report)):
+        image = read(kernel(t, 'aout', 'kernel.bin'))
+        at = image.index(header) + field
+        _, bss_end = kernel_range(kernel(t, 'aout'))
+        page_end = ((KERNEL_BASE + len(image)) | 0xfff) + 1
+        t.require(page_end < bss_end, f'{protocol}: the bss reaches past the page that the file ends in')
+        for ends in ((page_end, bss_end), (bss_end, 0)):
+            # Limine's copy of it follows the file in memory, for what reads
+            # past the file to come upon.
+            m = boot(t, patched(image, at, *ends), cmdline='x' * 32768)
+            r = report(t, m)
+            t.expect_eq(h(r, 'bss.zero'), 1, f'{protocol}: load and bss end {ends[0]:#x}, {ends[1]:#x}: bss zeroed')
+            m.stop()
+
+
+@check(ports=['bios'], tags=['multiboot1', 'multiboot2', 'memory'])
+def mb_modules_fill_memory(t):
+    """With a module that fits nowhere but where it was loaded, and many small
+    ones after it, all reach the kernel whole, each in memory of its own
+    [intent]."""
+    big = (bytes(range(251)) * (36 * 1024 * 1024 // 251 + 1))[:36 * 1024 * 1024]
+    modules = [('/big.bin', big, 'big')]
+    modules += [(f'/m{i:02}.bin', bytes([i + 1]) * 1000, f'module {i}') for i in range(24)]
+    digests = [fnv1a(data) for _, data, _ in modules]
+    for protocol, kernel, boot, report in (('multiboot1', mb1_kernel(t), boot_mb1, mb1_report),
+                                           ('multiboot2', mb2_kernel(t), boot_mb2, mb2_report)):
+        m = boot(t, HostFile(kernel), modules=modules, memory='64M', disk_kwargs={'size_mb': 80})
+        r = report(t, m)
+        mods = [tuple(int(x, 16) for x in v.split()) for v in r.multi['mod']]
+        t.expect_eq([end - start for start, end, *_ in mods], [len(data) for _, data, _ in modules],
+                    f'{protocol}: the size of each module')
+        t.expect_eq([f'{mod[-1]:016x}' for mod in mods], digests, f'{protocol}: the contents of each module')
+        lo, hi = kernel_range(kernel)
+        claimed = sorted([(lo, hi)] + [(start, end) for start, end, *_ in mods])
+        t.check(all(a[1] <= b[0] for a, b in zip(claimed, claimed[1:])), f'{protocol}: no overlaps: {claimed}')
         m.stop()

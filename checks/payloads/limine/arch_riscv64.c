@@ -161,13 +161,6 @@ void arch_check_entry(int base_rev, uint64_t entry_point) {
     check_state("riscv64.bsp", st, base_rev, want_t0, -1, 0);
 }
 
-void arch_prepare_aps(void) {
-}
-
-void arch_ap_hook(unsigned slot) {
-    (void)slot;
-}
-
 void arch_check_ap(int base_rev, unsigned slot, struct limine_mp_info *info) {
     uint64_t *st = ap_states[slot];
     char who[24] = "riscv64.ap.";
@@ -181,14 +174,10 @@ void arch_check_ap(int base_rev, unsigned slot, struct limine_mp_info *info) {
           st[ST_SATP], bsp_state[ST_SATP]);
 }
 
-void arch_check_late(int base_rev, uint64_t rsdp) {
-    (void)base_rev;
-    (void)rsdp;
-}
-
 static bool has_word(const char *list, int len, const char *word) {
     size_t n = strlen(word);
-    for (int i = 0; i + (int)n <= len; i++) {
+    // len includes the last string's NUL.
+    for (size_t i = 0; i + n < (size_t)len; i++) {
         if (memcmp(list + i, word, n) == 0
          && (i == 0 || list[i - 1] == '_' || list[i - 1] == 0)
          && (list[i + n] == 0 || list[i + n] == '_')) {

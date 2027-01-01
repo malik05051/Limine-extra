@@ -1,11 +1,14 @@
+import itertools
 import os
 import re
 import time
 import traceback
 
 from harness import media
+from harness.env import Skip
 from harness.media import Disk, Part, Fat, Iso, HostFile, Tree, ESP_TYPE
-from harness.ports import PORTS, MachineSpec, Drive, build_machine, qemu_version
+from harness.ports import (PARAVISOR_GUESTS, PORTS, REALM_FIRMWARE, MachineSpec, Drive, build_machine,
+                           cc_firmware, cc_qemu, cc_refusal, qemu_version, quoted)
 from harness.report import Report
 from harness.tpm import SoftwareTpm
 from harness.bootserver import BootServer
@@ -33,13 +36,10 @@ class CheckFailure(AssertionError):
     pass
 
 
-class Skip(Exception):
-    pass
-
-
 class CheckDef:
-    def __init__(self, func, ports, tags, timeout, name):
+    def __init__(self, func, args, ports, tags, timeout, name):
         self.func = func
+        self.args = args
         self.ports = ports
         self.tags = tags
         self.timeout = timeout
@@ -51,11 +51,22 @@ class CheckDef:
         return f'{self.module}.{self.name}'
 
 
-def check(ports=None, tags=(), timeout=180, name=None):
+def check(ports=None, tags=(), timeout=180, name=None, each=None):
     """Register a check function, run once per port in ports, and stopped
-    timeout seconds after its start or its latest machine's."""
+    timeout seconds after its start or its latest machine's. each gives the
+    values that further parameters of the function take: every combination of
+    them is a check of its own, named after its values."""
     def wrap(func):
-        REGISTRY.append(CheckDef(func, list(ports or PORTS), list(tags), timeout, name or func.__name__))
+        params = each or {}
+        for values in itertools.product(*params.values()):
+            args = dict(zip(params, values))
+            words = [value if isinstance(value, str) else f'{param}{value}' for param, value in args.items()]
+            run_name = '.'.join([name or func.__name__, *words])
+            # A check's results go in a directory of its name, and GitHub's
+            # upload-artifact refuses paths with a colon and the like.
+            if re.fullmatch(r'[A-Za-z0-9_.-]+', run_name) is None:
+                raise ValueError(f'{run_name!r} has characters that a check cannot be named with')
+            REGISTRY.append(CheckDef(func, args, list(ports or PORTS), list(tags), timeout, run_name))
         return func
     return wrap
 
@@ -213,12 +224,28 @@ class Context:
         self.tpms.append(tpm)
         return tpm
 
-    def machine(self, drives=(), start=True, name=None, tpm=None, **kwargs):
+    def need_cc_guest(self, kind):
+        """Skips the check where QEMU cannot run this kind of confidential
+        computing guest, or fails it where LIMINE_CHECK_CC_QEMU is set."""
+        if kind == 'realm' and not os.path.exists(self.env.ovmf(REALM_FIRMWARE)):
+            self.skip(f'no firmware image for Realms ({REALM_FIRMWARE})')
+        firmware = [] if kind in PARAVISOR_GUESTS else cc_firmware(self.env, self.port, self.workdir)
+        refusal = cc_refusal(self.port, kind, firmware)
+        if refusal is None:
+            return
+        message = f'{cc_qemu(self.port)} cannot run {kind} guests: {refusal}'
+        if os.environ.get('LIMINE_CHECK_CC_QEMU'):
+            self.fail(message)
+        self.skip(message)
+
+    def machine(self, drives=(), start=True, name=None, tpm=None, cc=None, **kwargs):
+        if cc is not None:
+            self.need_cc_guest(cc)
         self.counter += 1
         mdir = self.path(name or f'vm{self.counter}')
         if tpm is not None:
             kwargs['tpm_socket'] = tpm.socket(mdir)
-        spec = MachineSpec(self.port, drives=list(drives), **kwargs)
+        spec = MachineSpec(self.port, drives=list(drives), cc=cc, **kwargs)
         m = build_machine(self.env, spec, mdir, coverage=self.coverage)
         self.machines.append(m)
         self.restart_budget()
@@ -237,7 +264,7 @@ class Context:
                                     media='cdrom', bootindex=0 if disk is None else 2))
         return self.machine(drives=drives, **kwargs)
 
-    def boot_pxe(self, tree, bootfile, tftp_options=None, bootfile_size=False, **kwargs):
+    def boot_pxe(self, tree, bootfile, tftp_options=None, bootfile_size=False, next_server=True, **kwargs):
         """Start a machine booting bootfile over PXE, from the DHCP and TFTP
         servers of QEMU's user networking, the latter serving tree; or, given
         the TFTP options to support, from a BootServer, as the machine's
@@ -249,9 +276,9 @@ class Context:
         tree.materialise(root)
         server = None
         if tftp_options is None:
-            netdev = f'user,id=net0,tftp={root},bootfile={bootfile}'
+            netdev = f'user,id=net0,tftp={quoted(root)},bootfile={bootfile}'
         else:
-            server = BootServer(root, bootfile, tftp_options, bootfile_size)
+            server = BootServer(root, bootfile, tftp_options, bootfile_size, next_server)
             self.servers.append(server)
             netdev = server.netdev('net0')
         if self.port.is_uefi:
@@ -335,8 +362,9 @@ class Context:
                 if again is not None and settled(last, again):
                     m.keys_taken()
                     return again
-            if m.exited():
-                raise CheckTimeout(f'QEMU exited while waiting for {desc}')
+            ended = m.ended()
+            if ended is not None:
+                raise CheckTimeout(f'{ended} while waiting for {desc}')
             if time.monotonic() > deadline:
                 if last is not None:
                     raise CheckTimeout(f'timed out waiting for {desc}; last screen:\n{last.text()}')
@@ -359,8 +387,9 @@ class Context:
             if scr.find(needle):
                 m.keys_taken()
                 return scr
-            if m.exited():
-                raise CheckTimeout(f'QEMU exited while waiting for {needle!r} on the serial line')
+            ended = m.ended()
+            if ended is not None:
+                raise CheckTimeout(f'{ended} while waiting for {needle!r} on the serial line')
             if time.monotonic() > deadline:
                 raise CheckTimeout(f'timed out waiting for {needle!r} on the serial line; last screen:\n'
                                   + scr.text())

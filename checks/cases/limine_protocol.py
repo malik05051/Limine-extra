@@ -2,6 +2,7 @@ import calendar
 import re
 
 from harness.api import check
+from harness.elf import ElfFile
 from harness.media import HostFile
 from harness.ports import ALL_PORTS
 from harness.report import fnv1a, unescape
@@ -194,6 +195,20 @@ def elf_entry_point(t):
     t.expect_eq(report['entry'], 'elf', 'entry')
 
 
+@check(ports=ALL_PORTS, tags=['limine-protocol', 'memory'])
+def executable_file_not_requested(t):
+    """The executable's file is in executable and modules memory, like its
+    image, even if the executable does not ask for it [intent]."""
+    m, _ = boot_variant(t, 'noexecfile')
+    report = expect_report(t, m, 'noexecfile')
+    kernel = ElfFile(read(kernel_file(t, 'noexecfile')))
+    loads = [kernel.phdrs[i] for i in kernel.loads()]
+    image = max(p['p_vaddr'] + p['p_memsz'] for p in loads) - min(p['p_vaddr'] for p in loads)
+    regions = [e.split() for e in report.indexed('memmap')]
+    kept = sum(int(size, 16) for _, size, kind in regions if kind == 'executable_and_modules')
+    t.check(kept >= image + len(kernel.data), f'{kept:#x} bytes kept, {image:#x} of them the image')
+
+
 @check(ports=ALL_PORTS, tags=['limine-protocol'])
 def no_mp_request(t):
     """Without an MP request there is no MP response."""
@@ -229,11 +244,6 @@ PAGING = {
     'aarch64': ('max', 'cortex-a72', 1, '5level', '4level'),
     'riscv64': ('rv64,sv57=on', 'rv64,sv57=off', 2, 'sv57', 'sv48'),
 }
-
-
-def paging_cpu(t, top):
-    full, limited, *_ = PAGING[t.port.arch]
-    return full if top else limited
 
 
 @check(ports=[p for p in ALL_PORTS if p != 'uefi-loongarch64'], tags=['limine-protocol', 'paging'])
@@ -416,6 +426,30 @@ AMDVI_RUNNING = (1 << 3) | (1 << 4) | (1 << 7) | (1 << 8)
 VTD_ON = (1 << 31) | (1 << 26)
 
 
+@check(ports=['uefi-x86-64'], tags=['limine-protocol', 'smp'], each={'mode': ('xapic', 'x2apic')})
+@check(ports=['uefi-x86-64'], tags=['cc', 'limine-protocol', 'smp'], each={'mode': ('x2apic-locked',)})
+def pending_interrupt_acknowledged(t, mode):
+    """An interrupt that is pending when boot services are left is acknowledged
+    before a kernel is entered [intent], be the local APIC in xAPIC mode, in
+    x2APIC mode as the kernel supports it, or in x2APIC mode as the processor
+    has no other. The last is a guest whose processor hides that from Limine,
+    as only QEMU for guests has such a processor."""
+    from cases.chainload import probe_then_limine
+    config = 'timeout: 0\n' + entry('Test', path='boot():/kernel.elf')
+    variant, machine = {
+        'xapic': ('nomp', {'cpu': 'qemu64,+x2apic'}),
+        'x2apic': ('x2apic', {'cpu': 'qemu64,+x2apic'}),
+        'x2apic-locked': ('nomp', {'cpu': 'SapphireRapids,hypervisor=off,x2apic-locked=on',
+                                   'cc': 'paravisor-snp'})
+    }[mode]
+    m = probe_then_limine(t, 'ebspending:40', config, {'/kernel.elf': HostFile(kernel_file(t, variant))}, **machine)
+    r = t.kernel_report(m)
+    t.require('K ebspending=1' in m.stream('debugcon').text(), 'an interrupt was pending')
+    t.expect_eq(r['x86.apic_mode'], mode.removesuffix('-locked'), 'APIC mode')
+    t.expect_eq(r.int('x86.lapic_requested'), 0, 'interrupts still pending')
+    t.check('x86.lapic_in_service' in r.passes, 'no interrupt in service')
+
+
 @check(ports=['uefi-ia32', 'uefi-x86-64'], tags=['limine-protocol', 'iommu'])
 def iommu_off_at_entry(t):
     """An IOMMU the firmware left on, here the EFI probe that starts Limine,
@@ -574,6 +608,20 @@ def aarch64_entry_el(t):
         m.stop()
 
 
+@check(ports=['uefi-aarch64'], tags=['limine-protocol'])
+def aarch64_entry_nonvhe(t):
+    """Enter at EL2 with VHE even if firmware ran without it and its
+    translation tables extend beyond 32 bits [intent]."""
+    from cases.chainload import probe_then_limine
+    config = 'timeout: 0\n' + entry('Test', path='boot():/boot/kernel.elf')
+    files = {'/boot/kernel.elf': HostFile(kernel_file(t))}
+    m = probe_then_limine(t, 'nonvhe', config, files, memory='4G',
+                          cpu='cortex-a76', machine_opts=['virtualization=on', 'gic-version=2'])
+    report = expect_report(t, m, 'nonvhe')
+    t.require('K nonvhe.root=100000000' in report.raw, 'the probe reserved the root at 4 GiB')
+    t.expect_eq(report.int('aarch64.el'), 2, '[spec] EL2 with VHE')
+
+
 @check(ports=ALL_PORTS, tags=['limine-protocol'])
 def randomise_memory(t):
     """randomise_memory: yes, or its alias randomize_memory, fills RAM with
@@ -605,6 +653,20 @@ def x86_1gib_pages(t):
     executable checks holds the same [intent]."""
     m, _ = boot_variant(t, 'full', cpu='qemu64,+pdpe1gb')
     expect_report(t, m, '1GiB pages')
+
+
+@check(ports=['uefi-x86-64'], tags=['limine-protocol', 'memory'])
+def far_table(t):
+    """A table that the firmware names so far up that the direct map would have
+    it in the place of the executable is left out."""
+    from cases.chainload import probe_then_limine
+    kernel = read(kernel_file(t, 'full'))
+    config = 'timeout: 0\n' + entry('Test', path='boot():/kernel.elf')
+    page = (ElfFile(kernel).symbols()['mp_request'][0] - 0xffff800000000000) & ~0xfff
+    m = probe_then_limine(t, f'farfacs:{page:x}', config, {'/kernel.elf': kernel})
+    r = expect_report(t, m, 'a FACS beyond the direct map')
+    t.check(not any(e.startswith(f'{page:x} ') for e in r.indexed('memmap')), 'no entry of the memory map has it')
+    t.require(f'K farfacs={page:x}' in m.stream('debugcon').text(), 'the table was named')
 
 
 @check(ports=['uefi-riscv64'], tags=['limine-protocol', 'paging'])

@@ -111,10 +111,11 @@ those of the firmware itself.
 Measured boot is opt-in. Limine performs measurements only when the
 `measured_boot` config option is set to `yes` (also forced on under UEFI
 Secure Boot) **and** the firmware exposes `EFI_TCG2_PROTOCOL` with a TPM
-present. With either condition unmet, no PCR is extended by the bootloader;
-firmware's pre-boot event log is still captured and relayed if a TPM is
-present, since it carries useful PCR 0-7 information regardless of what Limine
-does.
+present, or, on confidential computing platforms without one,
+`EFI_CC_MEASUREMENT_PROTOCOL`. With either condition unmet, no PCR is extended
+by the bootloader; firmware's pre-boot event log is still captured and relayed
+if a TPM or the CC protocol is present, since it carries useful PCR 0-7
+information regardless of what Limine does.
 
 When measured boot is active, Limine extends the platform PCRs with the
 artifacts it loads, following the GRUB convention from the
@@ -141,11 +142,17 @@ in the TCG log is the NUL-terminated description identifying what was
 measured: `cmdline: <cmdline>` for command lines, `path: <kernel_path>` for
 the kernel image, `module_path: <module_path>` for modules and initrds,
 `dtb_path: <dtb_path>` for a DTB loaded from a file, `efi_dtb` for the
-firmware-provided DTB, and `limine_cfg` for the `limine.conf` blob.
+firmware-provided DTB, and `limine_cfg` for the configuration.
+
+With `EFI_CC_MEASUREMENT_PROTOCOL`, the event log holds the index of the
+measurement register that `MapPcrToMrIndex` gives for a PCR in place of the
+PCR's (e.g. on Intel TDX, 3, for RTMR[2], for both PCR 8 and PCR 9). The rest
+of this section applies unchanged.
 
 The captured TCG event log is published to the operating system via the
 `LINUX_EFI_TPM_EVENT_LOG` configuration table (for the Linux protocol), or
-via the TPM Event Log feature (for the Limine boot protocol).
+via the TPM Event Log feature (for the Limine boot protocol). The latter
+does not pass on a log that the firmware truncated for lack of room.
 
 The following additional behaviours also apply, so that the PCR state at
 handoff is consistent across attempts:
@@ -172,11 +179,11 @@ For PCR 8:
 
 For PCR 9:
 
-* `limine_cfg`: the on-disk `limine.conf` file bytes verbatim (no trailing
-  newline added, no NUL appended).
+* `limine_cfg`: the configuration bytes verbatim (no trailing newline added,
+  no NUL appended).
 * `path: <kernel_path>`: the full file bytes of the kernel image as opened
   by Limine (post-decompression for `$`-prefixed paths, after BLAKE2B hash
-  verification when Secure Boot is active).
+  verification where a hash is supplied).
 * `module_path: <module_path>`: the full file bytes of the module/initrd as
   loaded.
 * `dtb_path: <dtb_path>`/`efi_dtb`: the device tree blob bytes as loaded,
@@ -199,6 +206,39 @@ machine a different PCR 1 from a cold-booted one.
 `LoaderPcrSMBIOS` is set to the PCR used, and measurement is skipped when that
 variable already exists, so a stage that has already done this is not
 undone by extending the same PCR twice.
+
+## Confidential computing guests
+
+Limine boots in AMD SEV, SEV-ES, and SEV-SNP guests and Intel TDX trust domains
+(TDs) on x86-64, and in Arm CCA Realms on aarch64, all with UEFI firmware.
+
+What they can boot differs from other machines:
+
+* `protocol: linux` and EFI chainloading work in all of them. In SEV-ES and
+  SEV-SNP guests and TDs, a Linux kernel needs a 64-bit entry point.
+* `protocol: limine` and Multiboot 1 and 2 are refused in all of them.
+
+Linux kernels that can accept memory are left what the firmware has not
+accepted. For others, Limine has all of it accepted, which takes time in large
+guests.
+
+### Guests under a paravisor
+SEV-SNP guests and TDs can run under a paravisor, as Azure's confidential VMs
+do, which has them look much like ordinary machines. The same protocols are
+refused there where the paravisor says that it is there, as Hyper-V's does by
+CPUID leaf 0x4000000C. One that hides itself leaves an ordinary machine.
+Nothing else in this section applies but this: `EFER.NXE` is set in a TD, at
+32-bit entry points too, and must not be cleared, and `EFER.SVME` stays set in
+an SEV-SNP guest.
+
+### Limits
+* In an SEV-SNP guest outside of VMPL 0, Limine accepts memory through a Secure
+  VM Service Module (SVSM). Without one, memory that it would have to accept
+  stays reserved. An SVSM that asks for more memory to do its work gets none,
+  and the guest does not boot.
+* An SEV-SNP guest with a virtual top of memory only boots where that is a
+  power of two above all addresses of the memory map, and where the processor's
+  MSR or Hyper-V's CPUID leaf 0x4000000C tells it.
 
 ## BIOS/MBR
 In order to install Limine on a MBR device (which can just be a raw image

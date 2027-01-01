@@ -70,7 +70,8 @@ entry's title.
 *Options* are simple `option_name: string...` style "assignments".
 The string can have spaces and other special characters, without requiring
 quotations. New lines are delimiters. Option names are not case sensitive.
-An option's value is truncated at 4095 characters.
+An option's value is never truncated. A [path](#paths) may be at most 4095
+characters long, and an entry longer than that cannot be edited in the menu.
 
 Some *options* are part of an entry (*local*), some other options are *global*.
 *Global options* must come before the first *menu entry*. Any that come after
@@ -110,7 +111,9 @@ Miscellaneous:
   value is treated as `115200`. BIOS only, ignored with Limine UEFI.
 * `global_dtb` - If set, use this DTB instead of the firmware-provided DTB for
   Limine itself, as well as for any booted entry whose protocol supports DTBs
-  and the DTB is not locally overridden with `dtb_path`.
+  and the DTB is not locally overridden with `dtb_path`. Where this DTB cannot
+  be used, such an entry does not boot, but Limine itself still starts, with
+  what the firmware provides.
 * `default_entry` - Entry which will be automatically selected at startup.
   Can be a 1-based entry index (e.g. `1`), or an entry path (e.g.
   `OSes/Arch Linux`). Entry paths use `/` as a directory separator; literal
@@ -157,8 +160,8 @@ Miscellaneous:
   wallpaper or font whose hash does not match is skipped either way.
 * `measured_boot` - If set to `yes`, opt in to measured boot. Forced to `yes`
   when Secure Boot is active and a config hash is enrolled, and forced back to
-  `no` if the firmware does not expose a TPM 2.0 measurement interface. See
-  [USAGE.md](USAGE.md#measured-boot).
+  `no` if the firmware exposes neither a TPM 2.0 measurement interface nor a CC
+  measurement protocol. See [USAGE.md](USAGE.md#measured-boot).
 * `firmware_logo` - If set to `yes`, restore the OEM firmware boot logo upon
   handoff to the OS, instead of leaving a blank screen, by clearing the
   "displayed" status bit in the ACPI BGRT table so the OS redraws the logo
@@ -331,7 +334,8 @@ Editor control options:
   * `paging_mode` - Equivalent to setting both `max_paging_mode` and
     `min_paging_mode` to the same value.
   * `dtb_path` - A device tree blob to pass instead of the one provided by the
-    firmware.
+    firmware. The memory that it reserves is reserved in the memory map,
+    whether or not the executable asks for the blob.
 
 * multiboot1 and multiboot2 protocols:
   * `path` - The path of the executable.
@@ -428,8 +432,7 @@ A resource can be one of the following:
   is often the case for optical media).
 * `guid` - The `argument` takes the form of a GUID/UUID, such as
   `guid(736b5698-5ae1-4dff-be2c-ef8f44a61c52):/...`. The GUID is that of either
-  a filesystem, when available, or a GPT partition GUID, when using GPT, in a
-  unified namespace.
+  a GPT partition or a whole GPT disk.
 * `uuid` - Alias of `guid`.
 * `fslabel` - The `argument` is the name of the filesystem label of a
   partition, or of a whole volume where the filesystem occupies the entire

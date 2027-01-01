@@ -37,32 +37,45 @@ NOT_IMPERATIVE = {
 }
 
 AREA = re.compile(r'[A-Za-z0-9_.*+{},/-]+')
+BRACES = re.compile(r'\{[^{}]*\}')
 SCOPED_TYPE = re.compile(r'[A-Za-z]+\([^)]*\)!?:')
 BANG_TYPE = re.compile(r'[A-Za-z0-9_./-]+!:')
 REVERT = re.compile(r'(Revert|Reapply) ".+"')
 TRAILER = re.compile(r'([A-Za-z][A-Za-z0-9-]*): (\S.*)')
+# What git cherry-pick -x puts among the trailers.
+CHERRY_PICKED = re.compile(r'\(cherry picked from commit [0-9a-f]{40,64}\)')
 GENERATED = re.compile(r'(?i)\bgenerated (with|by)\b.*\b(ai|antigravity|chatgpt|claude|codex'
                        r'|copilot|cursor|gemini|windsurf)\b')
 URL_HOST = re.compile(r'(?i)\bhttps?://([a-z0-9.-]+)')
 
 # How AI assistants name themselves as co-authors, where people do not, and
 # where their sessions are.
-AI_DOMAINS = ('anthropic.com', 'chatgpt.com', 'claude.ai', 'claude.com', 'cursor.com',
-              'gemini.google.com', 'openai.com')
+AI_DOMAINS = ('aider.chat', 'anthropic.com', 'chatgpt.com', 'claude.ai', 'claude.com',
+              'cursor.com', 'gemini.google.com', 'openai.com', 'opencode.ai')
+# These domains also have addresses of people, so match the whole address.
+AI_ADDRESSES = {
+    'agent@warp.dev', 'amp@ampcode.com', 'crush@charm.land', 'openhands@all-hands.dev',
+    'qwen-coder@alibabacloud.com', 'roomote@roocode.com', 'vibe@mistral.ai'
+}
 AI_FIRST_WORDS = {'antigravity', 'chatgpt', 'codex', 'copilot', 'cursor', 'gemini', 'windsurf'}
-AI_BOT = re.compile(r'(?i)(claude|codex|copilot|cursor|devin|gemini|jules|openhands)[\w-]*\[bot\]')
+AI_BOT = re.compile(r'(?i)(claude|codex|copilot|cursor|devin|factory-droid|gemini|jules|openhands)'
+                    r'[\w-]*\[bot\]')
 CLAUDE = re.compile(r'(?i)claude(?: (?:code|fable|haiku|opus|sonnet)\b.*)?')
 
 # What AI tools put in a trailer's key, where the trailers people use have
 # none of it, and in its value, as AGENT_NAME:MODEL_VERSION.
 AI_KEY_WORDS = {
-    'agent', 'ai', 'antigravity', 'chatgpt', 'claude', 'codex', 'copilot', 'cursor', 'gemini',
-    'llm', 'session', 'windsurf'
+    'ai', 'antigravity', 'chatgpt', 'claude', 'codex', 'copilot', 'gemini', 'llm', 'windsurf'
 }
+# A line of the body may begin with these, so they only count in a trailer.
+ORDINARY_KEY_WORDS = {'agent', 'cursor', 'session'}
 AGENT_MODEL = re.compile(r'(?i)(antigravity|chatgpt|claude|codex|copilot|cursor|gemini|windsurf)'
                          r'[\w .-]*:\S')
 
 WIDTH = 72
+BODY_LINES = 3
+# A cherry-picked commit may have a note of what differs besides its own body.
+CHERRY_PICKED_BODY_LINES = 6
 
 
 def tracked_names():
@@ -81,8 +94,10 @@ def parse(text):
     rest = '\n'.join(lines[1:]).strip('\n')
     paragraphs = [p.split('\n') for p in re.split(r'\n\n+', rest) if p != '']
     trailers = []
-    if paragraphs and all(TRAILER.fullmatch(line) for line in paragraphs[-1]):
-        trailers = [TRAILER.fullmatch(line).groups() for line in paragraphs.pop()]
+    if paragraphs and all(TRAILER.fullmatch(line) or CHERRY_PICKED.fullmatch(line)
+                          for line in paragraphs[-1]):
+        matches = [TRAILER.fullmatch(line) for line in paragraphs.pop()]
+        trailers = [match.groups() for match in matches if match is not None]
     body = [line for p in paragraphs for line in p]
     return lines, body, trailers
 
@@ -90,8 +105,10 @@ def parse(text):
 def credits_ai(author):
     """Whether a `Name <email>` names an AI assistant."""
     name, _, email = author.partition('<')
-    domain = email.rstrip('>').strip().lower().rpartition('@')[2]
-    return (AI_BOT.search(author) is not None
+    address = email.rstrip('>').strip().lower()
+    domain = address.rpartition('@')[2]
+    return (address in AI_ADDRESSES
+            or AI_BOT.search(author) is not None
             or any(domain == d or domain.endswith('.' + d) for d in AI_DOMAINS)
             or any(word in AI_FIRST_WORDS for word in name.lower().split()[:1])
             or CLAUDE.fullmatch(name.strip()) is not None)
@@ -103,26 +120,23 @@ def links_ai(text):
                for host in (h.lower() for h in URL_HOST.findall(text)) for d in AI_DOMAINS)
 
 
-def names_ai(key, value):
+def names_ai(key, value, is_trailer):
     """Whether a trailer, or a line shaped like one, credits, names, or links
     to an AI assistant. Only a value naming a person is read as a name, so that
     a word like "cursor" elsewhere is no AI."""
+    words = key.lower().split('-')
     return (key.lower() == 'assisted-by'
-            or not AI_KEY_WORDS.isdisjoint(key.lower().split('-'))
+            or not AI_KEY_WORDS.isdisjoint(words)
+            or (is_trailer and not ORDINARY_KEY_WORDS.isdisjoint(words))
             or AGENT_MODEL.match(value) is not None
             or links_ai(value)
             or ((key.lower().endswith('-by') or '<' in value) and credits_ai(value)))
 
 
-def check_area(area, names, errors):
-    segments = area.split('/')
-    for i, segment in enumerate(segments):
-        if segment == segment.lower():
-            continue
-        if i == len(segments) - 1 and ('.' in segment or segment in names):
-            continue
-        errors.append(f'the area `{area}` is not lowercase, and only a file name it quotes may be')
-        return
+def is_lowercase(area, names):
+    """Whether area is lowercase but for a file name it quotes."""
+    path, _, last = area.rpartition('/')
+    return path == path.lower() and (last == last.lower() or '.' in last or last in names)
 
 
 def check_subject(subject, names, errors, warnings):
@@ -141,9 +155,14 @@ def check_subject(subject, names, errors, warnings):
     rest = subject
     while True:
         head, sep, tail = rest.partition(': ')
-        if sep == '' or not all(AREA.fullmatch(area) for area in head.split(', ')):
+        areas = head.split(', ')
+        if sep == '' or not all(AREA.fullmatch(area) for area in areas):
             break
-        levels.append(head.split(', '))
+        # A summary's first word may take a colon too, but is not lowercase.
+        if levels and not all(area.lower() in COMMIT_TYPES or is_lowercase(area, names)
+                              for area in areas):
+            break
+        levels.append(areas)
         rest = tail
     if not levels:
         errors.append('the subject is not `<area>: <Summary>`')
@@ -157,8 +176,11 @@ def check_subject(subject, names, errors, warnings):
                 errors.append('the area names the checks that come with a change: drop `checks`')
             elif area.startswith('checks/'):
                 errors.append(f'the test suite\'s area is `checks`, not `{area}`')
-            else:
-                check_area(area, names, errors)
+            elif ',' in BRACES.sub('', area):
+                errors.append(f'`{area}` joins several areas with `,`, not `, `')
+            elif not is_lowercase(area, names):
+                errors.append(f'the area `{area}` is not lowercase, and only a file name it quotes '
+                              'may be')
 
     summary = rest
     if summary == '':
@@ -177,16 +199,14 @@ def check_subject(subject, names, errors, warnings):
         errors.append(f'the summary is not in the imperative mood: `{word}`')
 
 
-def check_ai(lines, errors):
+def check_ai(lines, trailers, errors):
     """No line but the subject credits, names, or links to an AI assistant,
     whether among the trailers or misplaced in the body."""
-    if any(GENERATED.search(line) for line in lines):
-        errors.append('a "Generated with" line credits an AI assistant')
     for line in lines[1:]:
+        match = TRAILER.fullmatch(line)
         if GENERATED.search(line):
-            continue
-        trailer = TRAILER.fullmatch(line)
-        if trailer is not None and names_ai(*trailer.groups()):
+            errors.append('a "Generated with" line credits an AI assistant')
+        elif match is not None and names_ai(*match.groups(), match.groups() in trailers):
             errors.append(f'`{line}` credits an AI assistant, as no trailer may')
         elif links_ai(line):
             errors.append(f'`{line}` links to an AI assistant')
@@ -198,16 +218,18 @@ def check_message(text, names):
     warnings = []
     if text.strip() == '':
         return ['the message is empty'], warnings
-    lines, body, _ = parse(text)
+    lines, body, trailers = parse(text)
 
     check_subject(lines[0], names, errors, warnings)
     if len(lines) > 1 and lines[1] != '':
         errors.append('no blank line follows the subject')
-    if len(body) > 3:
-        errors.append(f'the body is {len(body)} lines long, past the 3 it may be')
+    picked = any(CHERRY_PICKED.fullmatch(line) for line in lines)
+    limit = CHERRY_PICKED_BODY_LINES if picked else BODY_LINES
+    if len(body) > limit:
+        errors.append(f'the body is {len(body)} lines long, past the {limit} it may be')
     if not all(line.isascii() for line in [lines[0]] + body):
         errors.append('the subject or body has a non-ASCII character')
-    check_ai(lines, errors)
+    check_ai(lines, trailers, errors)
     for line in body:
         if len(line) > WIDTH:
             warnings.append(f'a body line is {len(line)} columns long, past about {WIDTH}')
@@ -233,7 +255,7 @@ def report(name, subject, errors, warnings):
 
 
 def git(*args):
-    return subprocess.run(['git', *args], stdout=subprocess.PIPE, check=True).stdout.decode()
+    return subprocess.run(['git', *args], stdout=subprocess.PIPE, check=True).stdout
 
 
 def main():
@@ -244,12 +266,12 @@ def main():
     args = parser.parse_args()
 
     if args.message_file is not None:
-        with open(args.message_file, encoding='utf-8') as f:
+        with open(args.message_file, 'rb') as f:
             messages = [('message', f.read())]
     else:
         try:
-            shas = git('rev-list', '--no-merges', '--reverse', args.range).split()
-            messages = [(sha[:12], git('log', '-1', '--no-show-signature', '--format=%B', sha))
+            shas = git('rev-list', '--no-merges', '--reverse', args.range).decode().split()
+            messages = [(sha[:12], git('-c', 'log.showSignature=false', 'log', '-1', '--format=%B', sha))
                         for sha in shas]
         except (OSError, subprocess.CalledProcessError) as e:
             print(f'cannot list the commits in {args.range}: {e}', file=sys.stderr)
@@ -257,8 +279,11 @@ def main():
 
     names = tracked_names()
     failed = 0
-    for name, text in messages:
+    for name, message in messages:
+        text = message.decode(errors='replace')
         errors, warnings = check_message(text, names)
+        if text.encode() != message:
+            errors.append('the message is not UTF-8')
         if errors or warnings:
             report(name, text.strip('\n').split('\n')[0], errors, warnings)
         if errors:

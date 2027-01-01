@@ -17,6 +17,7 @@
 #include <lib/term.h>
 #include <lib/elsewhere.h>
 #include <sys/pic.h>
+#include <sys/cc.h>
 #include <sys/cpu.h>
 #include <sys/idt.h>
 #include <sys/iommu.h>
@@ -55,6 +56,13 @@ static void *mb1_info_alloc(void **mb1_info_raw, size_t size) {
 
 noreturn void multiboot1_load(char *config, char *cmdline) {
     struct file_handle *kernel_file;
+
+#if defined(UEFI) && defined(__x86_64__)
+    const char *guest = cc_guest_name();
+    if (guest != NULL) {
+        panic(true, "multiboot1: Not supported in confidential computing guests (%s)", guest);
+    }
+#endif
 
 #if defined(UEFI)
     if (cmdline != NULL) {
@@ -159,6 +167,9 @@ noreturn void multiboot1_load(char *config, char *cmdline) {
             panic(true, "multiboot1: Address tag offset underflow");
 
         size_t load_src = header_offset - addr_diff;
+        if (load_src > kernel_file_size) {
+            panic(true, "multiboot1: Load source exceeds kernel file size");
+        }
 
         size_t load_size;
         if (header.load_end_addr) {
@@ -166,8 +177,6 @@ noreturn void multiboot1_load(char *config, char *cmdline) {
                 panic(true, "multiboot1: Load end address less than load address");
             load_size = header.load_end_addr - header.load_addr;
         } else {
-            if (load_src > kernel_file_size)
-                panic(true, "multiboot1: Load source exceeds kernel file size");
             load_size = kernel_file_size - load_src;
         }
 
@@ -181,16 +190,13 @@ noreturn void multiboot1_load(char *config, char *cmdline) {
             bss_size = header.bss_end_addr - bss_addr;
         }
 
-        if (load_src > kernel_file_size || load_size > kernel_file_size - load_src) {
-            panic(true, "multiboot1: load_src + load_size exceeds kernel file size");
-        }
-
         size_t full_size = CHECKED_ADD(load_size, bss_size,
             panic(true, "multiboot1: load_size + bss_size overflow"));
 
         void *elsewhere = ext_mem_alloc(full_size);
 
-        memcpy(elsewhere, kernel + load_src, load_size);
+        // What load_end_addr takes in past the end of the file stays zero.
+        memcpy(elsewhere, kernel + load_src, MIN(load_size, kernel_file_size - load_src));
 
         entry_point = header.entry_addr;
 

@@ -3,6 +3,7 @@ import struct
 
 from harness.api import check
 from harness.media import HostFile
+from harness.ports import quoted
 from cases._common import boot_entry, check_report_clean, entry, kernel_file
 
 # x86 APs the MADT lists only as local x2APICs (ACPI 6.6 5.2.12.12), their
@@ -82,6 +83,26 @@ def x2apic_reverted_without_mp_request(t):
         m.stop()
 
 
+@check(ports=['uefi-ia32', 'uefi-x86-64'], tags=['smp', 'multiboot1'])
+def x2apic_reverted_keeps_lint_entries(t):
+    """Turning x2APIC back off leaves the LINT entries as the firmware had
+    them, here the virtual wire setup the EFI probe makes, LINT0 as ExtINT and
+    LINT1 as NMI, both unmasked [intent]. A processor would leave them masked
+    were they written while its APIC is software disabled (Intel SDM
+    325462-093 Vol. 3A, 13.4.7.2), which QEMU's does not."""
+    from cases.chainload import probe_then_limine
+    from cases.multiboot import mb1_kernel, mb1_report
+    config = 'timeout: 0\n' + entry('MB1', protocol='multiboot1', path='boot():/kernel', cmdline='x')
+    m = probe_then_limine(t, 'msr:1b wrmsr:835:700 wrmsr:836:400', config, {'/kernel': HostFile(mb1_kernel(t))},
+                          smp=SMP, cpu='qemu64,+x2apic', machine='q35', machine_opts=['kernel-irqchip=split'],
+                          extra=EXTRA)
+    r = mb1_report(t, m)
+    msr = re.search(r'K msr\.1b=([0-9a-f]+)', m.stream('debugcon').text())
+    t.require(msr is not None and int(msr.group(1), 16) & (1 << 10), 'the firmware had x2APIC enabled')
+    for name, want in (('lint0', 0x700), ('lint1', 0x400)):
+        t.expect_eq(int(r[f'lapic.{name}'], 16) & 0x1a7ff, want, f'{name}: delivery mode, polarity, trigger, mask')
+
+
 def dmar(flags):
     """A DMAR table (Intel VT-d 5.20 section 8.1) with no remapping units,
     just its flags."""
@@ -103,7 +124,8 @@ def x2apic_opt_out(t):
         with open(path, 'wb') as f:
             f.write(dmar(flags))
         m, _ = boot_entry(t, 'timeout: 0\n' + entry('Test', path='boot():/boot/kernel.elf', cmdline='x'),
-                          kernel_variant='x2apic', smp=2, cpu='qemu64,+x2apic', extra=['-acpitable', f'file={path}'])
+                          kernel_variant='x2apic', smp=2, cpu='qemu64,+x2apic',
+                          extra=['-acpitable', f'file={quoted(path)}'])
         r = t.kernel_report(m, timeout=120)
         check_report_clean(t, r)
         t.expect_eq(r['x86.apic_mode'], mode, f'DMAR flags {flags}: APIC mode')
@@ -146,6 +168,27 @@ def amd_apic_ids_past_15(t):
         t.check(int(fields['esr'], 16) & 0x80 == 0, f'{who}: an illegal register access ({fields["esr"]})')
         if fields['ext'] != 'ffffffff':
             t.check(int(fields['ext'], 16) & 4 != 0, f'{who}: 8-bit APIC IDs not enabled ({fields["ext"]})')
+
+
+@check(ports=['uefi-x86-64'], tags=['cc', 'limine-protocol', 'smp'])
+def local_apic_above_4g(t):
+    """A processor whose local APIC is above 4GiB (Intel SDM 325462-093 Vol. 3A,
+    13.4.5), in xAPIC mode, is started and gets that APIC set up. The machine is
+    a guest whose processor hides that from Limine, as only QEMU for guests can
+    have the APIC there."""
+    from cases.chainload import probe_then_limine
+    config = 'timeout: 0\n' + entry('Test', path='boot():/boot/kernel.elf')
+    m = probe_then_limine(t, f'wrmsr:1b:{1 << 39 | 0x900:x}', config,
+                          {'/boot/kernel.elf': HostFile(kernel_file(t, 'full'))}, smp=2, cc='paravisor-snp',
+                          cpu='SapphireRapids,hypervisor=off,phys-bits=46')
+    r = t.kernel_report(m)
+    # EFER.SVME stays set in such a guest.
+    t.expect_eq([failure for failure in r.failures if '.efer_exact: ' not in failure], [], 'payload checks failed')
+    base = int(r['x86.entry'].split('apic_base ')[1], 16)
+    t.expect_eq(base, 1 << 39 | 0x900, 'IA32_APIC_BASE')
+    t.expect_eq((r.int('mp.cpu_count'), r.int('mp.aps_started')), (2, 1), 'the processors listed, and started')
+    lapics = ap_lapics(r)
+    t.expect_eq(len(lapics), 1, 'local APIC states reported')
 
 
 @check(ports=['uefi-ia32', 'uefi-x86-64'], tags=['limine-protocol', 'smp'])

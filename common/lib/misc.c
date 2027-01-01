@@ -1,6 +1,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
+#if defined(UEFI)
+#   include <efi.h>
+#endif
 #include <lib/libc.h>
 #include <lib/misc.h>
 #include <lib/print.h>
@@ -13,7 +16,9 @@
 #include <lib/term.h>
 #include <lib/tpm.h>
 #include <fs/file.h>
+#include <mm/efi_pt.h>
 #include <mm/pmm.h>
+#include <sys/cc.h>
 #include <libfdt.h>
 
 #if defined(UEFI)
@@ -38,6 +43,7 @@ extern symbol multiboot_spinup_32, multiboot_spinup_32_end;
 // Consumed by common_spinup.
 uintptr_t spinup_low_go32 = 0;
 uintptr_t spinup_low_stack_top = 0;
+uint32_t misc_spinup_efer = 0;
 
 #define SPINUP_TRAMP_STACK_SIZE 4096
 
@@ -78,18 +84,6 @@ void prepare_spinup_tramp(void) {
     spinup_tramp_buf = ext_mem_alloc(total);
     spinup_tramp_off = 0;
 
-    // spinup_go32 runs from here in compatibility mode, before it turns paging
-    // off, so the firmware page tables still govern it. An EfiLoaderCode
-    // allocation is not on its own a promise that the pages are executable.
-    struct efi_guid mem_attr_guid = EFI_MEMORY_ATTRIBUTE_PROTOCOL_GUID;
-    struct efi_memory_attribute_protocol *mem_attr = NULL;
-    if (gBS->locate_protocol(&mem_attr_guid, NULL, (void **)&mem_attr) == EFI_SUCCESS) {
-        mem_attr->clear_memory_attributes(mem_attr,
-            (efi_physical_address)(uintptr_t)spinup_tramp_buf,
-            ALIGN_UP(total, 4096, panic(false, "spinup: trampoline overflow")),
-            EFI_MEMORY_XP);
-    }
-
     spinup_low_go32 = (uintptr_t)spinup_stow(spinup_go32, spinup_go32_end);
 
     spinup_relocs[spinup_relocs_n].hi = limine_spinup_32;
@@ -106,6 +100,12 @@ void prepare_spinup_tramp(void) {
 
     // Scratch stack grows down from the tail of the buffer.
     spinup_low_stack_top = ALIGN_DOWN((uintptr_t)spinup_tramp_buf + total, 16);
+
+    // The paravisor may answer clearing EFER.NXE by a #GP (Intel TDX Module TD
+    // Partitioning 354807-007, Table 23.2).
+    if (cc_is_td_under_paravisor()) {
+        misc_spinup_efer = 1 << 11;
+    }
 }
 
 void *spinup_tramp_low(void *hi) {
@@ -120,6 +120,9 @@ void *spinup_tramp_low(void *hi) {
 
 bool editor_enabled = true;
 bool help_hidden = false;
+// Whether the firmware has Secure Boot enabled, and whether Limine enforces it
+// too.
+bool misc_firmware_secure_boot = false;
 bool secure_boot_active = false;
 
 uint64_t usec_at_bootloader_entry;
@@ -151,28 +154,33 @@ bool is_efi_serial_present(void) {
 
 bool parse_resolution(size_t *width, size_t *height, size_t *bpp, const char *buf) {
     size_t res[3] = {0};
-
+    size_t count = bpp != NULL ? 3 : 2;
     const char *first = buf;
-    for (size_t i = 0; i < 3; i++) {
+    for (size_t i = 0; i < count; i++) {
         const char *last;
-        size_t x = strtoui(first, &last, 10);
-        if (first == last)
-            break;
+        uint64_t x = strtoui(first, &last, 10);
+        if (first == last || x > SIZE_MAX) {
+            return false;
+        }
         res[i] = x;
-        if (*last == 0)
+        if (*last == '\0') {
             break;
+        }
+        if (i + 1 == count || (*last != 'x' && *last != 'X')) {
+            return false;
+        }
         first = last + 1;
     }
 
-    if (res[0] == 0 || res[1] == 0)
+    if (res[0] == 0 || res[1] == 0) {
         return false;
+    }
 
-    if (res[2] == 0)
-        res[2] = 32;
-
-    *width = res[0], *height = res[1];
-    if (bpp != NULL)
-        *bpp = res[2];
+    *width = res[0];
+    *height = res[1];
+    if (bpp != NULL) {
+        *bpp = res[2] != 0 ? res[2] : 32;
+    }
 
     return true;
 }
@@ -213,6 +221,44 @@ size_t get_trailing_zeros(uint64_t val) {
     return 64;
 }
 
+// Gives a copy of the file, which is only read once, so that a tree that is
+// asked for again, such as to be measured, is the one that was used.
+static void *load_device_tree(char *path, size_t *size) {
+    static char *loaded_path = NULL;
+    static void *loaded = NULL;
+    static size_t loaded_size = 0;
+
+    if (loaded_path == NULL || strcmp(loaded_path, path) != 0) {
+        // A URI the parser refuses panics whatever required says, since
+        // ignoring one would silently drop a hash the config asked for.
+        struct file_handle *file;
+#if defined(__i386__)
+        file = uri_open(path, MEMMAP_BOOTLOADER_RECLAIMABLE, false, NULL, NULL);
+#else
+        file = uri_open(path, MEMMAP_BOOTLOADER_RECLAIMABLE, false);
+#endif
+        if (file == NULL) {
+            return NULL;
+        }
+
+        if (loaded_path != NULL) {
+            pmm_free(loaded_path, strlen(loaded_path) + 1);
+            pmm_free(loaded, loaded_size);
+        }
+        loaded_path = strdup(path);
+        loaded = file->fd;
+        loaded_size = file->size;
+        fclose(file);
+
+        printv("dtb: loaded dtb from file `%#`\n", path);
+    }
+
+    void *copy = ext_mem_alloc(loaded_size);
+    memcpy(copy, loaded, loaded_size);
+    *size = loaded_size;
+    return copy;
+}
+
 void *get_device_tree_blob(const char *config, size_t extra_size,
                            bool measure, bool required) {
     int ret;
@@ -222,33 +268,23 @@ void *get_device_tree_blob(const char *config, size_t extra_size,
 
     {
         char *dtb_path = NULL;
-        bool soft_panic;
+        bool soft_panic = false;
         if (config != NULL) {
             dtb_path = config_get_value(config, 0, "dtb_path");
             soft_panic = true;
-        }
-        if (dtb_path == NULL) {
-            dtb_path = config_get_value(NULL, 0, "global_dtb");
-            soft_panic = false;
+            if (dtb_path == NULL) {
+                dtb_path = config_get_value(NULL, 0, "global_dtb");
+                soft_panic = false;
+            }
         }
         if (dtb_path != NULL) {
-            // A URI the parser refuses panics whatever required says, since
-            // ignoring one would silently drop a hash the config asked for.
-            struct file_handle *dtb_file = uri_open(dtb_path, MEMMAP_BOOTLOADER_RECLAIMABLE, false
-#if defined(__i386__)
-                , NULL, NULL
-#endif
-            );
+            dtb = load_device_tree(dtb_path, &size);
 
-            if (dtb_file == NULL && required) {
+            if (dtb == NULL && required) {
                 panic(soft_panic, "dtb: Failed to open device tree blob with path `%#`. Is the path correct?", dtb_path);
             }
 
-            if (dtb_file != NULL) {
-                dtb = dtb_file->fd;
-                size = dtb_file->size;
-                fclose(dtb_file);
-
+            if (dtb != NULL) {
                 ret = fdt_check_full(dtb, size);
                 if (ret != 0) {
                     if (required) {
@@ -268,8 +304,6 @@ void *get_device_tree_blob(const char *config, size_t extra_size,
                                 dtb, size, "dtb_path: ", dtb_path);
                 }
 #endif
-
-                printv("dtb: loaded dtb at %p from file `%#`\n", dtb, dtb_path);
             }
         }
     }
@@ -279,8 +313,16 @@ void *get_device_tree_blob(const char *config, size_t extra_size,
         struct efi_guid dtb_guid = EFI_DTB_TABLE_GUID;
         for (size_t i = 0; i < gST->number_of_table_entries; i++) {
             struct efi_configuration_table *cur_table = &gST->configuration_table[i];
-            if (memcmp(&cur_table->vendor_guid, &dtb_guid, sizeof(struct efi_guid)))
+            if (memcmp(&cur_table->vendor_guid, &dtb_guid, sizeof(struct efi_guid)) != 0) {
                 continue;
+            }
+            if (cur_table->vendor_table == NULL
+             || fdt_check_header(cur_table->vendor_table) != 0) {
+                if (required) {
+                    panic(true, "dtb: Invalid firmware device tree blob");
+                }
+                break;
+            }
             size = fdt_totalsize(cur_table->vendor_table);
             if (measure) {
                 tpm_measure(TPM_PCR_LOADED_IMAGES, TPM_EV_IPL,
@@ -492,6 +534,11 @@ bool efi_leave_boot_services(void) {
 
     const size_t EFI_COPY_MAX_ENTRIES = efi_copy_alloc / efi_desc_size;
 
+#if defined(__x86_64__)
+    uint64_t svsm_base, svsm_top;
+    cc_svsm_memory(&svsm_base, &svsm_top);
+#endif
+
 #if defined(__x86_64__) || defined(__i386__)
     asm volatile ("cli" ::: "memory");
 #elif defined(__aarch64__)
@@ -525,7 +572,17 @@ bool efi_leave_boot_services(void) {
         // others held as loader memory.
         for (uint64_t cur = base; cur < top;) {
             uint64_t run_top = top;
-            bool owned = false;
+            uint32_t type = orig_entry->type;
+
+#if defined(__x86_64__)
+            // As in init_memmap().
+            if (cur < svsm_base) {
+                run_top = MIN(run_top, svsm_base);
+            } else if (cur < svsm_top) {
+                type = EFI_RESERVED_MEMORY_TYPE;
+                run_top = MIN(run_top, svsm_top);
+            }
+#endif
 
             for (size_t j = 0; j < untouched_memmap_entries; j++) {
                 if (untouched_memmap[j].type != MEMMAP_USABLE)
@@ -535,7 +592,7 @@ bool efi_leave_boot_services(void) {
                 uint64_t reg_top = CHECKED_ADD(reg_base, untouched_memmap[j].length, continue);
 
                 if (cur >= reg_base && cur < reg_top) {
-                    owned = true;
+                    type = EFI_CONVENTIONAL_MEMORY;
                     if (reg_top < run_top) {
                         run_top = reg_top;
                     }
@@ -547,14 +604,24 @@ bool efi_leave_boot_services(void) {
                 }
             }
 
+#if defined(__x86_64__)
+            // See MISC_UNACCEPTED_UNIT.
+            if (type == EFI_UNACCEPTED_MEMORY_TYPE) {
+                uint64_t unit_top = cur + MISC_UNACCEPTED_UNIT - cur % MISC_UNACCEPTED_UNIT;
+                if (cur % MISC_UNACCEPTED_UNIT == 0 && unit_top <= run_top) {
+                    run_top = ALIGN_DOWN(run_top, MISC_UNACCEPTED_UNIT);
+                } else {
+                    run_top = MIN(run_top, unit_top);
+                }
+            }
+#endif
+
             struct efi_memory_descriptor *new_entry = (void *)efi_copy
                                                     + efi_copy_i * efi_desc_size;
             memcpy(new_entry, orig_entry, efi_desc_size);
             new_entry->physical_start = cur;
             new_entry->number_of_pages = (run_top - cur) / 4096;
-            if (owned) {
-                new_entry->type = EFI_CONVENTIONAL_MEMORY;
-            }
+            new_entry->type = type;
             if (cur != base) {
                 new_entry->virtual_start = 0;
             }
@@ -574,6 +641,21 @@ bool efi_leave_boot_services(void) {
     // The firmware may have allocated what we never claimed, and anything
     // allocated from here on must not land on it.
     pmm_leave_firmware_allocations();
+
+#if defined(__x86_64__)
+    efi_pt_map_all();
+
+    // Kernels that do not accept memory must not use what is still unaccepted.
+    for (size_t offset = 0; offset < efi_mmap_size; offset += efi_desc_size) {
+        const struct efi_memory_descriptor *entry = (const void *)efi_mmap + offset;
+        if (entry->type == EFI_UNACCEPTED_MEMORY_TYPE) {
+            uint64_t length = CHECKED_MUL(entry->number_of_pages, 4096, continue);
+            memmap_alloc_range(
+                entry->physical_start, length, MEMMAP_RESERVED, 0, true, false, true
+            );
+        }
+    }
+#endif
 
     printv("efi: Exited boot services.\n");
 

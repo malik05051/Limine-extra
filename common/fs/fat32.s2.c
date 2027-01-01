@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <fs/fat32.h>
+#include <fs/file.h>
 #include <lib/misc.h>
 #include <drivers/disk.h>
 #include <lib/libc.h>
@@ -10,7 +11,8 @@
 #include <stdbool.h>
 
 #define FAT32_LFN_MAX_ENTRIES 20
-#define FAT32_LFN_MAX_FILENAME_LENGTH (FAT32_LFN_MAX_ENTRIES * 13 + 1)
+// One UTF-16 code unit can take three bytes in UTF-8, a pair only four.
+#define FAT32_LFN_MAX_BYTES (FAT32_LFN_MAX_ENTRIES * 13 * 3)
 
 #define FAT32_ATTRIBUTE_SUBDIRECTORY 0x10
 #define FAT32_LFN_ATTRIBUTE 0x0F
@@ -98,8 +100,6 @@ struct fat32_lfn_entry {
     char name3[4];
 } __attribute__((packed));
 
-static int fat32_open_in(struct fat32_context* context, struct fat32_directory_entry* directory, struct fat32_directory_entry* file, const char* name);
-
 static int fat32_init_context(struct fat32_context* context, struct volume *part) {
     context->part = part;
 
@@ -178,7 +178,11 @@ bytes_per_sector_valid:;
     size_t data_sects = total_sects - metadata_sects;
     size_t clusters_count = data_sects / bpb.sectors_per_cluster;
 
-    if (clusters_count < 4085) {
+    // Only FAT32 has a 16-bit FAT size of 0, and mkfs.fat -F 32 makes small
+    // volumes of it with fewer clusters than the type takes.
+    if (bpb.sectors_per_fat_16 == 0) {
+        context->type = 32;
+    } else if (clusters_count < 4085) {
         context->type = 12;
     } else if (clusters_count < 65525) {
         context->type = 16;
@@ -296,9 +300,8 @@ static int read_cluster_from_map(struct fat32_context *context, uint32_t cluster
 static uint32_t *cache_cluster_chain(struct fat32_context *context,
                                      uint32_t initial_cluster,
                                      size_t *_chain_length) {
-    uint32_t cluster_limit = (context->type == 12 ? 0xfef     : 0)
-                           | (context->type == 16 ? 0xffef    : 0)
-                           | (context->type == 32 ? 0xfffffef : 0);
+    uint32_t cluster_limit = (context->type == 12 ? 0xff5 : 0) | (context->type == 16 ? 0xfff5 : 0)
+                           | (context->type == 32 ? 0xffffff5 : 0);
     if (initial_cluster < 0x2 || initial_cluster > cluster_limit)
         return NULL;
 
@@ -457,12 +460,12 @@ static bool fat32_cp437_encodes(uint16_t c) {
     return false;
 }
 
-static bool fat32_filename_to_8_3(uint16_t *dest, const char *src) {
+static bool fat32_filename_to_8_3(uint16_t *dest, const char *src, size_t src_len) {
     // A name that fits 8.3 is at most 12 characters with its dot, each a
     // single code unit, so a longer src cannot match.
     uint16_t src16[8 + 1 + 3 + 1];
     size_t len;
-    if (!utf8_to_utf16(src16, SIZEOF_ARRAY(src16), src, strlen(src), &len)) {
+    if (!utf8_to_utf16(src16, SIZEOF_ARRAY(src16), src, src_len, &len)) {
         return false;
     }
 
@@ -556,20 +559,67 @@ static struct fat32_directory_entry *fat32_load_directory(struct fat32_context *
     return directory_entries;
 }
 
-static int fat32_open_in(struct fat32_context* context, struct fat32_directory_entry* directory, struct fat32_directory_entry* file, const char* name) {
+static int fat32_open_in(
+    struct fat32_context *context,
+    struct fat32_directory_entry *directory,
+    struct fat32_directory_entry *file,
+    const char *name,
+    size_t name_len
+) {
     size_t block_size = context->sectors_per_cluster * context->bytes_per_sector;
     uint16_t current_lfn[FAT32_LFN_MAX_ENTRIES * 13];
     unsigned int lfn_expected = 0;
     uint8_t lfn_checksum = 0;
 
     size_t dir_chain_len;
-    struct fat32_directory_entry *directory_entries =
-        fat32_load_directory(context, directory, &dir_chain_len);
+    struct fat32_directory_entry *directory_entries;
 
-    if (directory_entries == NULL) {
-        return -1;
+    if (directory != NULL) {
+        uint32_t current_cluster_number = directory->cluster_num_low;
+        if (context->type == 32)
+            current_cluster_number |= (uint32_t)directory->cluster_num_high << 16;
+
+        uint32_t *directory_cluster_chain = cache_cluster_chain(context, current_cluster_number, &dir_chain_len);
+
+        if (directory_cluster_chain == NULL)
+            return -1;
+
+        size_t alloc_size = CHECKED_MUL(dir_chain_len, block_size, ({
+            pmm_free(directory_cluster_chain, dir_chain_len * sizeof(uint32_t));
+            return -1;
+        }));
+        if (alloc_size > 256 * 1024 * 1024) {
+            pmm_free(directory_cluster_chain, dir_chain_len * sizeof(uint32_t));
+            return -1;
+        }
+
+        directory_entries = ext_mem_alloc(alloc_size);
+
+        if (!read_cluster_chain(context, directory_cluster_chain, dir_chain_len, directory_entries, 0, alloc_size)) {
+            pmm_free(directory_entries, alloc_size);
+            pmm_free(directory_cluster_chain, dir_chain_len * sizeof(uint32_t));
+            return -1;
+        }
+
+        pmm_free(directory_cluster_chain, dir_chain_len * sizeof(uint32_t));
+    } else {
+        dir_chain_len = DIV_ROUNDUP(context->root_entries * sizeof(struct fat32_directory_entry), block_size, return 1);
+
+        size_t alloc_size = CHECKED_MUL(dir_chain_len, block_size, return -1);
+        if (alloc_size > 256 * 1024 * 1024) {
+            return -1;
+        }
+
+        directory_entries = ext_mem_alloc(alloc_size);
+
+        if (!volume_read(context->part, directory_entries, (uint64_t)context->root_start * context->bytes_per_sector, context->root_entries * sizeof(struct fat32_directory_entry))) {
+            pmm_free(directory_entries, alloc_size);
+            return -1;
+        }
     }
 
+    uint16_t sfn[8 + 3];
+    bool has_sfn = name != NULL && fat32_filename_to_8_3(sfn, name, name_len);
     int ret;
 
     for (size_t i = 0; i < (dir_chain_len * block_size) / sizeof(struct fat32_directory_entry); i++) {
@@ -636,14 +686,16 @@ static int fat32_open_in(struct fat32_context* context, struct fat32_directory_e
                 continue;
 
             // A truncated name would match a request for a prefix of it.
-            char lfn_utf8[FAT32_LFN_MAX_FILENAME_LENGTH];
-            if (!utf16_to_utf8(lfn_utf8, sizeof(lfn_utf8), current_lfn, SIZEOF_ARRAY(current_lfn), NULL)) {
+            char lfn_utf8[FAT32_LFN_MAX_BYTES + 1];
+            size_t len;
+            bool complete = utf16_to_utf8(
+                lfn_utf8, sizeof(lfn_utf8), current_lfn, SIZEOF_ARRAY(current_lfn), &len
+            );
+            if (!complete || len != name_len) {
                 continue;
             }
 
-            int (*strcmpfn)(const char *, const char *) = case_insensitive_fopen ? strcasecmp : strcmp;
-
-            if (strcmpfn(lfn_utf8, name) == 0) {
+            if ((case_insensitive_fopen ? strncasecmp : strncmp)(lfn_utf8, name, len) == 0) {
                 // A set that does not validly name the entry after it decides
                 // nothing: the name being looked for can still appear further
                 // down the directory, so keep scanning rather than give up.
@@ -671,12 +723,7 @@ static int fat32_open_in(struct fat32_context* context, struct fat32_directory_e
             // It is a volume label, skip
             continue;
         }
-        // SFN
-        uint16_t fn[8+3];
-        if (!fat32_filename_to_8_3(fn, name)) {
-            continue;
-        }
-        if (fat32_sfn_matches(directory_entries[i].file_name_and_ext, fn)) {
+        if (has_sfn && fat32_sfn_matches(directory_entries[i].file_name_and_ext, sfn)) {
             *file = directory_entries[i];
             ret = 0;
             goto out;
@@ -689,6 +736,152 @@ static int fat32_open_in(struct fat32_context* context, struct fat32_directory_e
 out:
     pmm_free(directory_entries, dir_chain_len * block_size);
     return ret;
+}
+
+char *fat32_get_label(struct volume *part) {
+    struct fat32_context context;
+    if (fat32_init_context(&context, part) != 0) {
+        return NULL;
+    }
+
+    struct fat32_directory_entry _current_directory;
+    struct fat32_directory_entry *current_directory;
+
+    switch (context.type) {
+        case 12:
+        case 16:
+            current_directory = NULL;
+            break;
+        case 32:
+            _current_directory.cluster_num_low = context.root_directory_cluster & 0xFFFF;
+            _current_directory.cluster_num_high = context.root_directory_cluster >> 16;
+            current_directory = &_current_directory;
+            break;
+        default:
+            __builtin_unreachable();
+    }
+
+    char *label;
+    int ret = fat32_open_in(
+        &context, current_directory, (struct fat32_directory_entry *)&label, NULL, 0
+    );
+    if (ret != 0) {
+        return NULL;
+    }
+
+    return label;
+}
+
+static uint64_t fat32_read(struct file_handle *handle, void *buf, uint64_t loc, uint64_t count);
+static void fat32_close(struct file_handle *file);
+
+struct file_handle *fat32_open(struct volume *part, const char *path) {
+    struct fat32_context context;
+    int r = fat32_init_context(&context, part);
+
+    if (r) {
+        return NULL;
+    }
+
+    struct fat32_directory_entry _current_directory;
+    struct fat32_directory_entry *current_directory;
+    struct fat32_directory_entry current_file;
+
+    while (*path == '/') {
+        path++;
+    }
+
+    // walk down the directory tree
+    switch (context.type) {
+        case 12:
+        case 16:
+            current_directory = NULL;
+            break;
+        case 32:
+            _current_directory.cluster_num_low = context.root_directory_cluster & 0xFFFF;
+            _current_directory.cluster_num_high = context.root_directory_cluster >> 16;
+            current_directory = &_current_directory;
+            break;
+        default:
+            __builtin_unreachable();
+    }
+
+    for (;;) {
+        size_t len = 0;
+        while (path[len] != '\0' && path[len] != '/') {
+            if (len == FAT32_LFN_MAX_BYTES) {
+                return NULL;
+            }
+            len++;
+        }
+
+        if (len == 0) {
+            return NULL;
+        }
+        if (fat32_open_in(&context, current_directory, &current_file, path, len) != 0) {
+            return NULL;
+        }
+
+        bool expect_directory = path[len] == '/';
+        bool is_directory = (current_file.attribute & FAT32_ATTRIBUTE_SUBDIRECTORY) != 0;
+        if (is_directory != expect_directory) {
+            return NULL;
+        }
+
+        if (expect_directory) {
+            path += len + 1;
+            _current_directory = current_file;
+            current_directory = &_current_directory;
+        } else {
+            struct file_handle *handle = ext_mem_alloc(sizeof(struct file_handle));
+            struct fat32_file_handle *ret = ext_mem_alloc(sizeof(struct fat32_file_handle));
+
+            ret->context = context;
+            ret->first_cluster = current_file.cluster_num_low;
+            if (context.type == 32)
+                ret->first_cluster |= (uint64_t)current_file.cluster_num_high << 16;
+
+            ret->size_bytes = current_file.file_size_bytes;
+            // Initialize chain_len before calling cache_cluster_chain
+            // (cache_cluster_chain may return NULL without setting it for empty files)
+            ret->chain_len = 0;
+            ret->cluster_chain = cache_cluster_chain(&context, ret->first_cluster, &ret->chain_len);
+
+            uint64_t block_size = (uint64_t)context.sectors_per_cluster * (uint64_t)context.bytes_per_sector;
+
+            if (ret->size_bytes > (uint64_t)ret->chain_len * block_size) {
+                pmm_free(ret->cluster_chain, ret->chain_len * sizeof(uint32_t));
+                pmm_free(ret, sizeof(struct fat32_file_handle));
+                pmm_free(handle, sizeof(struct file_handle));
+                return NULL;
+            }
+
+            handle->fd = (void *)ret;
+            handle->read = fat32_read;
+            handle->close = fat32_close;
+            handle->size = ret->size_bytes;
+            handle->vol = part;
+#if defined(UEFI)
+            handle->efi_part_handle = part->efi_part_handle;
+#endif
+
+            return handle;
+        }
+    }
+}
+
+static uint64_t fat32_read(struct file_handle *file, void *buf, uint64_t loc, uint64_t count) {
+    struct fat32_file_handle *f = file->fd;
+    if (!read_cluster_chain(&f->context, f->cluster_chain, f->chain_len, buf, loc, count)) {
+        panic(false, "fat32: cluster chain read failed (corrupted filesystem?)");
+    }
+    return count;
+}
+
+static void fat32_close(struct file_handle *file) {
+    struct fat32_file_handle *f = file->fd;
+    pmm_free(f->cluster_chain, f->chain_len * sizeof(uint32_t));
+    pmm_free(f, sizeof(struct fat32_file_handle));
 }
 
 // Reassemble the printable name of a short entry, which is stored as a
@@ -746,7 +939,7 @@ bool fat32_readdir(struct volume *part, const char *path,
         }
     }
 
-    char component[FAT32_LFN_MAX_FILENAME_LENGTH];
+    char component[FAT32_LFN_MAX_BYTES + 1];
 
     for (size_t i = 0; path[i] != 0;) {
         if (path[i] == '/') {
@@ -764,7 +957,7 @@ bool fat32_readdir(struct volume *part, const char *path,
         component[j] = 0;
 
         struct fat32_directory_entry found;
-        if (fat32_open_in(&context, current_directory, &found, component) != 0) {
+        if (fat32_open_in(&context, current_directory, &found, component, strlen(component)) != 0) {
             return false;
         }
         if (!(found.attribute & FAT32_ATTRIBUTE_SUBDIRECTORY)) {
@@ -847,7 +1040,7 @@ bool fat32_readdir(struct volume *part, const char *path,
             continue;
         }
 
-        char name[FAT32_LFN_MAX_FILENAME_LENGTH];
+        char name[FAT32_LFN_MAX_BYTES + 1];
 
         // A long name only belongs to the short entry it was checksummed
         // against; anything else is a stale or truncated set.
@@ -870,166 +1063,4 @@ bool fat32_readdir(struct volume *part, const char *path,
 
     pmm_free(directory_entries, dir_chain_len * block_size);
     return true;
-}
-
-char *fat32_get_label(struct volume *part) {
-    struct fat32_context context;
-    if (fat32_init_context(&context, part) != 0) {
-        return NULL;
-    }
-
-    struct fat32_directory_entry _current_directory;
-    struct fat32_directory_entry *current_directory;
-
-    switch (context.type) {
-        case 12:
-        case 16:
-            current_directory = NULL;
-            break;
-        case 32:
-            _current_directory.cluster_num_low = context.root_directory_cluster & 0xFFFF;
-            _current_directory.cluster_num_high = context.root_directory_cluster >> 16;
-            current_directory = &_current_directory;
-            break;
-        default:
-            __builtin_unreachable();
-    }
-
-    char *label;
-    if (fat32_open_in(&context, current_directory, (struct fat32_directory_entry *)&label, NULL) != 0) {
-        return NULL;
-    }
-
-    return label;
-}
-
-static uint64_t fat32_read(struct file_handle *handle, void *buf, uint64_t loc, uint64_t count);
-static void fat32_close(struct file_handle *file);
-
-struct file_handle *fat32_open(struct volume *part, const char *path) {
-    struct fat32_context context;
-    int r = fat32_init_context(&context, part);
-
-    if (r) {
-        return NULL;
-    }
-
-    struct fat32_directory_entry _current_directory;
-    struct fat32_directory_entry *current_directory;
-    struct fat32_directory_entry current_file;
-    unsigned int current_index = 0;
-    char current_part[FAT32_LFN_MAX_FILENAME_LENGTH];
-
-    // skip leading slashes
-    while (path[current_index] == '/') {
-        current_index++;
-    }
-
-    // walk down the directory tree
-    switch (context.type) {
-        case 12:
-        case 16:
-            current_directory = NULL;
-            break;
-        case 32:
-            _current_directory.cluster_num_low = context.root_directory_cluster & 0xFFFF;
-            _current_directory.cluster_num_high = context.root_directory_cluster >> 16;
-            current_directory = &_current_directory;
-            break;
-        default:
-            __builtin_unreachable();
-    }
-
-    for (;;) {
-        bool expect_directory = false;
-        bool found_terminator = false;
-
-        for (unsigned int i = 0; i < SIZEOF_ARRAY(current_part) - 1; i++) {
-            // Check for overflow before computing path index
-            unsigned int path_idx;
-            path_idx = CHECKED_ADD(i, current_index, return NULL);
-
-            if (path[path_idx] == 0) {
-                memcpy(current_part, path + current_index, i);
-                current_part[i] = 0;
-                expect_directory = false;
-                found_terminator = true;
-                break;
-            }
-
-            if (path[path_idx] == '/') {
-                memcpy(current_part, path + current_index, i);
-                current_part[i] = 0;
-                current_index = CHECKED_ADD(current_index, i + 1, return NULL);
-                expect_directory = true;
-                found_terminator = true;
-                break;
-            }
-        }
-
-        // If loop completed without finding terminator, path component is too long
-        if (!found_terminator) {
-            return NULL;
-        }
-
-        if ((r = fat32_open_in(&context, current_directory, &current_file, current_part)) != 0) {
-            return NULL;
-        }
-
-        if (expect_directory) {
-            if (!(current_file.attribute & FAT32_ATTRIBUTE_SUBDIRECTORY)) {
-                return NULL;
-            }
-            _current_directory = current_file;
-            current_directory = &_current_directory;
-        } else {
-            struct file_handle *handle = ext_mem_alloc(sizeof(struct file_handle));
-            struct fat32_file_handle *ret = ext_mem_alloc(sizeof(struct fat32_file_handle));
-
-            ret->context = context;
-            ret->first_cluster = current_file.cluster_num_low;
-            if (context.type == 32)
-                ret->first_cluster |= (uint64_t)current_file.cluster_num_high << 16;
-
-            ret->size_bytes = current_file.file_size_bytes;
-            // Initialize chain_len before calling cache_cluster_chain
-            // (cache_cluster_chain may return NULL without setting it for empty files)
-            ret->chain_len = 0;
-            ret->cluster_chain = cache_cluster_chain(&context, ret->first_cluster, &ret->chain_len);
-
-            uint64_t block_size = (uint64_t)context.sectors_per_cluster * (uint64_t)context.bytes_per_sector;
-
-            if (ret->size_bytes > (uint64_t)ret->chain_len * block_size) {
-                pmm_free(ret->cluster_chain, ret->chain_len * sizeof(uint32_t));
-                pmm_free(ret, sizeof(struct fat32_file_handle));
-                pmm_free(handle, sizeof(struct file_handle));
-                return NULL;
-            }
-
-            handle->fd = (void *)ret;
-            handle->read = fat32_read;
-            handle->close = fat32_close;
-            handle->size = ret->size_bytes;
-            handle->vol = part;
-#if defined(UEFI)
-            handle->efi_part_handle = part->efi_part_handle;
-#endif
-
-            return handle;
-        }
-    }
-}
-
-static uint64_t fat32_read(struct file_handle *file, void *buf, uint64_t loc, uint64_t count) {
-    struct fat32_file_handle *f = file->fd;
-    if (!read_cluster_chain(&f->context, f->cluster_chain, f->chain_len, buf, loc, count)) {
-        panic(false, "fat32: cluster chain read failed (corrupted filesystem?)");
-    }
-    return count;
-}
-
-static void fat32_close(struct file_handle *file) {
-    struct fat32_file_handle *f = file->fd;
-    pmm_free(f->cluster_chain, f->chain_len * sizeof(uint32_t));
-    pmm_free(f, sizeof(struct fat32_file_handle));
 }

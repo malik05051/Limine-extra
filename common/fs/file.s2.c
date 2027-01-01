@@ -24,12 +24,6 @@ char *fs_get_label(struct volume *part) {
     return NULL;
 }
 
-bool fs_get_guid(struct guid *guid, struct volume *part) {
-    (void)guid; (void)part;
-
-    return false;
-}
-
 bool case_insensitive_fopen = false;
 
 bool fs_readdir(struct volume *part, const char *path,
