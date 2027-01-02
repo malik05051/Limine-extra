@@ -1,13 +1,17 @@
 import ipaddress
+import struct
 import time
+from hashlib import blake2b
 
 from harness.api import check
 from harness.media import HostFile, Tree
 from harness.ports import ALL_PORTS, UEFI_PORTS
-from harness.report import unescape
+from harness.report import fnv1a, unescape
 from cases._common import (check_file, check_report_clean, entry, kernel_file, panics_in_turn, read, screen_text,
                            wait_panic)
+from cases.bios_quirks import limine_end, memory_map
 from cases.chainload import probe, probe_report
+from cases.linux import bzimage, initrd_image, initrd_report, stub
 from cases.multiboot import mb2_kernel, mb2_report, mb2_tags
 
 # Booting over the network, as USAGE.md's BIOS/PXE and UEFI/PXE sections and
@@ -122,6 +126,94 @@ def pxe_mb2_network_tag(t):
     op, yiaddr, cookie, options = dhcp_message(bytes.fromhex(r['network']))
     t.expect_eq((op, yiaddr, cookie), (2, CLIENT, '63825363'), '[spec: RFC 2131] a BOOTREPLY to us, DHCP magic cookie')
     t.expect_eq(options.get(53), bytes([DHCPACK]), '[spec: RFC 2132] message type DHCPACK')
+
+
+def pxe_quirk_machine(t, quirk, free_kib=0):
+    """Boot the check executable over PXE, from a stack with a quirk; free_kib
+    is the free base memory size pxequirk-lowered.bin is to give."""
+    config = 'timeout: 0\n' + kernel_entry(t, f'despite {quirk}')
+    tree = pxe_tree(t, {'/limine.conf': config}, {'/boot/kernel.elf': HostFile(kernel_file(t, 'full'))})
+    program = read(t.env.payload('bios', f'pxequirk-{quirk}.bin'))
+    if free_kib != 0:
+        program = program[:1022] + struct.pack('<H', free_kib)
+    tree.add('/quirk.bin', program + read(t.env.bin('limine-bios-pxe.bin')))
+    return t.boot_pxe(tree, 'quirk.bin')
+
+
+def pxe_boot_with_quirk(t, quirk):
+    m = pxe_quirk_machine(t, quirk)
+    r = t.kernel_report(m, timeout=30)
+    t.check('Quirk in place before Limine' in m.stream('debugcon').text(), 'the quirk in place')
+    t.expect_eq(unescape(r['cmdline']), f'despite {quirk}', 'booted')
+
+
+@check(ports=['bios'], tags=['pxe'])
+def pxe_upper_halves_destroyed(t):
+    """PXE API calls that destroy the upper halves of the 32-bit registers, as
+    some BIOSes' INT 13h does, do not stop the boot [intent]."""
+    pxe_boot_with_quirk(t, 'halves')
+
+
+@check(ports=['bios'], tags=['pxe'])
+def pxe_no_cached_reply(t):
+    """A PXE stack that has no boot server's reply cached, only the DHCP ACK,
+    has that name the server to load from, as Hyper has it [intent]."""
+    pxe_boot_with_quirk(t, 'noreply')
+
+
+@check(ports=['bios'], tags=['pxe', 'memory'])
+def pxe_rom_memory_left_alone(t):
+    """Memory taken by option ROMs is neither used nor handed on as usable
+    where E820 leaves out part of it itself, as with some PXE stacks [user]."""
+    top = 592 * 1024
+    m = pxe_quirk_machine(t, 'lowered', free_kib=592)
+    held = [e for e in memory_map(t.kernel_report(m, timeout=30))
+            if e[0] < 0xa0000 and e[1] > top and e[2] != 'reserved']
+    t.expect_eq(held, [], f'memory above {top:#x} used or usable')
+
+
+@check(ports=['bios'], tags=['pxe', 'memory'])
+def pxe_rom_memory_kept(t):
+    """Booted over PXE, Limine stops rather than use memory that option ROMs
+    took, as the PXE stack it loads through runs from there [user]."""
+    msg, _ = wait_panic(t, pxe_quirk_machine(t, 'lowered', free_kib=limine_end(t)))
+    t.expect_eq(msg, 'Conventional memory allocation failed', 'panic')
+
+
+@check(ports=UEFI_PORTS, tags=['pxe'])
+def pxe_no_next_server(t):
+    """A DHCP server that names no next server, being the TFTP server itself,
+    is taken for that by its server identifier (RFC 2132, 9.7), as edk2 takes
+    it to load Limine [user]. iPXE, the boot ROM on BIOS here, loads nothing
+    from one."""
+    m = pxe_boot(t, {'/limine.conf': 'timeout: 0\n' + kernel_entry(t, 'by identifier')},
+                 {'/boot/kernel.elf': HostFile(kernel_file(t, 'full'))},
+                 tftp_options=('blksize', 'tsize'), next_server=False)
+    t.expect_eq(unescape(t.kernel_report(m, timeout=30)['cmdline']), 'by identifier', 'booted')
+
+
+@check(ports=ALL_PORTS, tags=['pxe', 'memory'])
+def pxe_many_files(t):
+    """An entry of 60 modules loads over PXE: BIOS Limine, which has some 30
+    pages below 1MiB to give, does not use one up with each file [user]."""
+    files = {f'/m/{i}': f'module {i}\n'.encode() for i in range(60)}
+    modules = [(f'boot():/m/{i}', str(i)) for i in range(60)]
+    config = 'timeout: 0\n' + kernel_entry(t, 'many', modules=modules)
+    m = pxe_boot(t, {'/limine.conf': config}, {'/boot/kernel.elf': HostFile(kernel_file(t, 'full')), **files})
+    r = t.kernel_report(m, timeout=30)
+    t.expect_eq([r[f'module.{i:02}.string'] for i in range(60)], [str(i) for i in range(60)], 'every module')
+
+
+@check(ports=ALL_PORTS, tags=['pxe', 'linux'])
+def pxe_linux_modules(t):
+    """The modules of a Linux kernel load over PXE, their hashes checked."""
+    files = {'/a': b'the first module' * 5000, '/b': b'the second'}
+    config = 'timeout: 0\n' + entry('Net', protocol='linux', path='boot():/Image', cmdline='x', modules=[
+        (f'boot():{path}#{blake2b(data).hexdigest()}', None) for path, data in files.items()])
+    kernel = bzimage(t) if t.port.is_x86 else stub(t)
+    m = pxe_boot(t, {'/limine.conf': config}, {'/Image': kernel, **files})
+    image = initrd_image(files.items())
+    t.expect_eq(initrd_report(t, m), (len(image), int(fnv1a(image), 16)), 'the initrd')
 
 
 @check(ports=UEFI_PORTS, tags=['pxe', 'chainload'])

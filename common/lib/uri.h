@@ -24,8 +24,9 @@ struct file_handle *uri_open(char *uri, uint32_t type, bool allow_high_mem
 );
 
 // Same as uri_open, for a resource the boot can do without: a problem that
-// would return to the menu is printed instead and NULL is returned, and so is
-// a hash mismatch, whatever hash_mismatch_panic says.
+// would return to the menu, or a failure to decompress, is printed instead and
+// NULL is returned, and so is a hash mismatch, whatever hash_mismatch_panic
+// says.
 struct file_handle *uri_open_optional(char *uri, uint32_t type, bool allow_high_mem
 #if defined(__i386__)
     , void (*memcpy_to_64)(uint64_t dst, void *src, size_t count)
@@ -42,5 +43,13 @@ struct file_handle *uri_open_optional(char *uri, uint32_t type, bool allow_high_
 struct file_handle *uri_peek(char *uri);
 
 #endif
+
+
+// Same as uri_open, for a caller that puts several resources into one area and
+// so needs their sizes first: one that need not be decoded is not read yet.
+// uri_read() then puts the whole of a resource at buf, its hash checked. It is
+// to be called once for each, with the same URI.
+struct file_handle *uri_open_unread(char *uri);
+void uri_read(struct file_handle *fh, char *uri, void *buf);
 
 #endif

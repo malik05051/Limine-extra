@@ -541,7 +541,11 @@ struct gterm_config {
 int gterm_get_rotation(char *config, struct fb_info *fb) {
     char *rotation_str = config_get_value(config, 0, "INTERFACE_ROTATION");
     if (rotation_str != NULL) {
-        int rotation_val = strtoui(rotation_str, NULL, 10);
+        const char *end;
+        uint64_t rotation_val = strtoui(rotation_str, &end, 10);
+        if (*end != '\0') {
+            return FLANTERM_FB_ROTATE_0;
+        }
         switch (rotation_val) {
             case 90: return FLANTERM_FB_ROTATE_90;
             case 180: return FLANTERM_FB_ROTATE_180;
@@ -744,15 +748,23 @@ config_no_load_font:;
     cfg->font_scale_is_default = true;
 
     char *menu_font_scale = config_get_value(config, 0, "TERM_FONT_SCALE");
-    if (menu_font_scale != NULL) {
-        if (!parse_resolution(&cfg->font_scale_x, &cfg->font_scale_y, NULL, menu_font_scale)
-         || cfg->font_scale_x > 8 || cfg->font_scale_y > 8) {
-            cfg->font_scale_x = 1;
-            cfg->font_scale_y = 1;
-        } else {
-            cfg->font_scale_is_default = false;
-        }
+    if (menu_font_scale == NULL) {
+        return;
     }
+
+    const char *last;
+    uint64_t scale_x = strtoui(menu_font_scale, &last, 10);
+    if (scale_x == 0 || scale_x > 8 || (*last != 'x' && *last != 'X')) {
+        return;
+    }
+    uint64_t scale_y = strtoui(last + 1, &last, 10);
+    if (scale_y == 0 || scale_y > 8 || *last != '\0') {
+        return;
+    }
+
+    cfg->font_scale_x = scale_x;
+    cfg->font_scale_y = scale_y;
+    cfg->font_scale_is_default = false;
 }
 
 static void gterm_fb_setup(struct fb_info *fb, char *config,

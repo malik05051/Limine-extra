@@ -45,7 +45,15 @@ extern size_t untouched_memmap_entries;
 
 extern bool allocations_disallowed;
 
+// Memory that a kernel must not get, though its page tables map it already,
+// becomes of this type.
+extern uint32_t pmm_kept_memory_type;
+
+#if defined(BIOS)
+void init_memmap(bool booted_from_pxe);
+#elif defined(UEFI)
 void init_memmap(void);
+#endif
 struct memmap_entry *get_memmap(size_t *entries);
 struct memmap_entry *get_raw_memmap(size_t *entry_count);
 size_t get_raw_memmap_max_entries(void);
@@ -55,6 +63,13 @@ bool memmap_alloc_range_in(struct memmap_entry *m, size_t *_count,
                            uint64_t base, uint64_t length, uint32_t type, uint32_t overlay_type, bool do_panic, bool simulation, bool new_entry);
 bool memmap_alloc_range(uint64_t base, uint64_t length, uint32_t type, uint32_t overlay_type, bool panic, bool simulation, bool new_entry);
 void pmm_randomise_memory(void);
+
+// Keeps a range from allocations and from kernels. What of it is allocated
+// already is reserved once it is freed.
+void pmm_reserve_range(uint64_t base, uint64_t top);
+
+// Gives what is still allocated in such ranges the type pmm_kept_memory_type.
+void pmm_retype_reserved_ranges(void);
 
 void *ext_mem_alloc_size_t(size_t count);
 void *ext_mem_alloc(uint64_t count);
@@ -75,6 +90,17 @@ void *pmm_realloc(void *old_ptr, uint64_t old_size, uint64_t new_size);
 void pmm_release_uefi_mem(void);
 void pmm_claim_all_usable(void);
 void pmm_leave_firmware_allocations(void);
+
+#if defined(__x86_64__)
+struct efi_memory_descriptor;
+
+// Returns the entry of the last memory map read that has the address, or NULL,
+// and lowers *top to where that changes.
+const struct efi_memory_descriptor *pmm_find_uefi_memory(uint64_t address, uint64_t *top);
+// Returns whether, by that map, a range is free, unaccepted, or given back by
+// pmm_release_uefi_mem().
+bool pmm_is_free(uint64_t base, uint64_t top);
+#endif
 #endif
 
 bool check_usable_memory(uint64_t base, uint64_t top);

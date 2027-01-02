@@ -1,8 +1,12 @@
 #if defined(__x86_64__) || defined(__i386__)
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdnoreturn.h>
+#if defined(UEFI)
+#   include <efi.h>
+#endif
 #include <protos/linux.h>
 #include <fs/file.h>
 #include <lib/libc.h>
@@ -18,6 +22,7 @@
 #include <lib/fb.h>
 #include <lib/acpi.h>
 #include <sys/iommu.h>
+#include <sys/cc.h>
 #include <sys/cpu.h>
 #include <sys/lapic.h>
 #include <drivers/edid.h>
@@ -66,8 +71,8 @@ struct setup_header {
     uint8_t reserved_238[4];
     uint8_t reserved_23c[4];
     uint8_t reserved_240[8];
-    uint8_t reserved_248[4];
-    uint8_t reserved_24c[4];
+    uint32_t payload_offset;
+    uint32_t payload_length;
     uint64_t setup_data;
     uint64_t pref_address;
     uint32_t init_size;
@@ -246,6 +251,165 @@ static uint32_t linux_version_of(struct file_handle *kernel_file,
     return LINUX_VER(major, minor);
 }
 
+#if defined(UEFI) && defined(__x86_64__)
+// Linux takes unaccepted memory (UEFI 2.11 section 7.2) by this configuration
+// table.
+#define LINUX_EFI_UNACCEPTED_MEMORY_GUID \
+    { 0xd5d1de3c, 0x105c, 0x44f9, { 0x9e, 0xa9, 0xbc, 0xef, 0x98, 0x12, 0x00, 0x31 } }
+
+struct linux_efi_unaccepted_memory {
+    uint32_t version;
+    uint32_t unit_size;
+    uint64_t phys_base;
+    // Of the bitmap, which has a bit for each unaccepted unit from phys_base
+    uint64_t size;
+    uint8_t bitmap[];
+};
+
+// EDK2 accepts all memory of SEV-SNP guests in ExitBootServices() unless this
+// is called.
+#define OVMF_SEV_MEMORY_ACCEPTANCE_PROTOCOL_GUID \
+    { 0xc5a010fe, 0x38a7, 0x4531, { 0x8a, 0x4a, 0x05, 0x00, 0xd2, 0xfd, 0x16, 0x49 } }
+
+struct ovmf_sev_memory_acceptance_protocol {
+    efi_status (EFI_API *allow_unaccepted_memory)(
+        struct ovmf_sev_memory_acceptance_protocol *this
+    );
+};
+
+static bool find_unaccepted_memory(uint64_t *base, uint64_t *top) {
+    if (cc_guest() != CC_GUEST_TDX && cc_guest() != CC_GUEST_SEV_SNP) {
+        return false;
+    }
+
+    *base = UINT64_MAX;
+    *top = 0;
+    for (size_t offset = 0; offset < efi_mmap_size; offset += efi_desc_size) {
+        const struct efi_memory_descriptor *entry = (const void *)efi_mmap + offset;
+        if (entry->type == EFI_UNACCEPTED_MEMORY_TYPE) {
+            *base = MIN(*base, entry->physical_start);
+            *top = MAX(*top, entry->physical_start + entry->number_of_pages * 4096);
+        }
+    }
+    return *base < *top;
+}
+
+// Distributions have added this to older kernels, so the version does not
+// tell, but the uncompressed part of the image has the GUID in its code.
+// Compilers may split it, so only its first half is looked for.
+static bool takes_unaccepted_memory(
+    const struct file_handle *kernel_file,
+    const struct setup_header *setup_header,
+    size_t real_mode_code_size
+) {
+    struct efi_guid guid = LINUX_EFI_UNACCEPTED_MEMORY_GUID;
+    const uint8_t *image = kernel_file->fd;
+    uint64_t payload = (uint64_t)real_mode_code_size + setup_header->payload_offset;
+    uint64_t payload_top = payload + setup_header->payload_length;
+
+    if (setup_header->version < 0x208 || setup_header->payload_length == 0
+     || payload_top > kernel_file->size) {
+        return false;
+    }
+
+    for (size_t i = 0; i + 8 <= kernel_file->size; i++) {
+        if (i + 8 > payload && i < payload_top) {
+            i = payload_top - 1;
+        } else if (memcmp(&image[i], &guid, 8) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Installs the table with no unit marked, and has the firmware leave memory
+// unaccepted, or returns NULL.
+static struct linux_efi_unaccepted_memory *install_unaccepted_memory_table(
+    uint64_t base,
+    uint64_t top
+) {
+    base = ALIGN_DOWN(base, MISC_UNACCEPTED_UNIT);
+    uint64_t bitmap_size = (top - base) / (MISC_UNACCEPTED_UNIT * 8) + 1;
+    size_t table_size = sizeof(struct linux_efi_unaccepted_memory) + bitmap_size;
+    struct linux_efi_unaccepted_memory *table;
+    efi_status status = gBS->allocate_pool(EFI_ACPI_RECLAIM_MEMORY, table_size, (void **)&table);
+    if (status != EFI_SUCCESS) {
+        return NULL;
+    }
+
+    memset(table, 0, table_size);
+    table->version = 1;
+    table->unit_size = MISC_UNACCEPTED_UNIT;
+    table->phys_base = base;
+    table->size = bitmap_size;
+    struct efi_guid table_guid = LINUX_EFI_UNACCEPTED_MEMORY_GUID;
+    if (gBS->install_configuration_table(&table_guid, table) != EFI_SUCCESS) {
+        gBS->free_pool(table);
+        return NULL;
+    }
+
+    struct efi_guid guid = OVMF_SEV_MEMORY_ACCEPTANCE_PROTOCOL_GUID;
+    struct ovmf_sev_memory_acceptance_protocol *protocol;
+    if (gBS->locate_protocol(&guid, NULL, (void **)&protocol) == EFI_SUCCESS) {
+        protocol->allow_unaccepted_memory(protocol);
+    }
+    return table;
+}
+
+// Unaccepted memory is reserved in the E820 map unless the kernel gets it
+// here: by the table, or accepted where it is less than a unit or there is no
+// table.
+static void hand_over_unaccepted_memory(struct linux_efi_unaccepted_memory *table) {
+    for (size_t offset = 0; offset < efi_mmap_size; offset += efi_desc_size) {
+        struct efi_memory_descriptor *entry = (void *)efi_mmap + offset;
+        if (entry->type != EFI_UNACCEPTED_MEMORY_TYPE) {
+            continue;
+        }
+
+        uint64_t base = entry->physical_start;
+        uint64_t length = entry->number_of_pages * 4096;
+        if (table != NULL && base % MISC_UNACCEPTED_UNIT == 0
+         && length >= MISC_UNACCEPTED_UNIT) {
+            size_t first = (base - table->phys_base) / MISC_UNACCEPTED_UNIT;
+            for (size_t unit = first; unit < first + length / MISC_UNACCEPTED_UNIT; unit++) {
+                table->bitmap[unit / 8] |= 1 << (unit % 8);
+            }
+        } else if (cc_accept_memory(base, base + length)) {
+            entry->type = EFI_CONVENTIONAL_MEMORY;
+        } else {
+            continue;
+        }
+        memmap_alloc_range_in(
+            untouched_memmap, &untouched_memmap_entries, base, length, MEMMAP_USABLE, 0, true,
+            false, true
+        );
+    }
+}
+#endif
+
+// Moves *address up to the lowest aligned one, no higher than max, that has
+// size bytes of free memory.
+static bool find_kernel_room(uintptr_t *address, uint64_t size, uint64_t align, uint64_t max) {
+    uint64_t lowest = UINT64_MAX;
+
+    for (size_t i = 0; i < memmap_entries; i++) {
+        if (memmap[i].type != MEMMAP_USABLE) {
+            continue;
+        }
+        uint64_t top = CHECKED_ADD(memmap[i].base, memmap[i].length, continue);
+        uint64_t base = ALIGN_UP(MAX(memmap[i].base, (uint64_t)*address), align, continue);
+        if (base < top && top - base >= size) {
+            lowest = MIN(lowest, base);
+        }
+    }
+
+    if (lowest > max) {
+        return false;
+    }
+    *address = (uintptr_t)lowest;
+    return true;
+}
+
 noreturn void linux_load(char *config, char *cmdline) {
     struct file_handle *kernel_file;
 
@@ -394,12 +558,31 @@ noreturn void linux_load(char *config, char *cmdline) {
     uint64_t kernel_addr_limit = 0xffffffff;
 #if defined(UEFI) && defined(__x86_64__)
     // xloadflags only exists from 2.12; below that the field is padding.
-    bool xlf_64bit_entry = setup_header->version >= 0x20c
-                        && (setup_header->xloadflags & 3) == 3;
+    uint16_t xloadflags = setup_header->version >= 0x20c ? setup_header->xloadflags : 0;
+    bool xlf_64bit_entry = (xloadflags & 3) == 3;
 
     if (xlf_64bit_entry) {
         kernel_addr_limit = UINT64_MAX;
     }
+
+    // No handler can ask the host for what it emulates with paging off.
+    if (cc_state_protected()) {
+        if ((xloadflags & (1 << 0)) == 0) {
+            panic(
+                true,
+                "linux: Kernel has no 64-bit entry point, which SEV-ES, SEV-SNP, and TDX "
+                "guests need"
+            );
+        }
+        use_64_bit_proto = true;
+    }
+
+    // The file is still open here.
+    uint64_t unaccepted_base, unaccepted_top;
+    bool leaves_unaccepted = find_unaccepted_memory(&unaccepted_base, &unaccepted_top)
+                          && takes_unaccepted_memory(
+                                 kernel_file, setup_header, real_mode_code_size
+                             );
 #endif
     uintptr_t kernel_search_start = 0x100000;
     if (setup_header->version >= 0x20a
@@ -420,26 +603,30 @@ noreturn void linux_load(char *config, char *cmdline) {
     if ((uint64_t)kernel_load_addr > kernel_addr_max) {
         panic(true, "linux: Failed to allocate memory for kernel");
     }
+    uint64_t kernel_pages_size = ALIGN_UP(
+        kernel_alloc_size, 4096, panic(true, "linux: Alignment overflow")
+    );
     for (;;) {
-        if (memmap_alloc_range(kernel_load_addr,
-                ALIGN_UP(kernel_alloc_size, 4096, panic(true, "linux: Alignment overflow")),
-                MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE, false, false, false))
+        bool allocated = memmap_alloc_range(
+            kernel_load_addr, kernel_pages_size, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE,
+            false, false, false
+        );
+        if (allocated) {
             break;
+        }
 
         if (!relocatable_kernel) {
             panic(true, "linux: Non-relocatable kernel could not be loaded at required address %X", (uint64_t)kernel_load_addr);
         }
 
-        // The first bound is not a multiple of the alignment, so the step can
-        // pass it rather than land on it; the second is what the handoff can
-        // express, and passing that is what truncates the address to zero.
-        if (kernel_load_addr >= 0xfff00000
-         || (uint64_t)kernel_load_addr + kernel_align > kernel_addr_max) {
+        // A refusal from the firmware leaves the map saying what it holds, so
+        // the search goes on from the same address.
+        bool found = find_kernel_room(
+            &kernel_load_addr, kernel_pages_size, kernel_align, kernel_addr_max
+        );
+        if (!found) {
             panic(true, "linux: Failed to allocate memory for kernel");
         }
-
-        kernel_load_addr = CHECKED_ADD(kernel_load_addr, kernel_align,
-                panic(true, "linux: Failed to allocate memory for kernel"));
     }
 
 #if defined(UEFI) && defined(__x86_64__)
@@ -471,7 +658,7 @@ noreturn void linux_load(char *config, char *cmdline) {
     ///////////////////////////////////////
     // Modules
     ///////////////////////////////////////
-    size_t size_of_all_modules = 0;
+    uint64_t size_of_all_modules = 0;
 
     size_t module_count;
     for (module_count = 0; ; module_count++) {
@@ -495,21 +682,20 @@ noreturn void linux_load(char *config, char *cmdline) {
             print("linux: Loading module `%#`...\n", module_path);
         }
 
-        struct file_handle *module;
-        if ((module = uri_open(module_path, MEMMAP_BOOTLOADER_RECLAIMABLE,
-#if defined(__i386__)
-            false, NULL, NULL
-#else
-            true
-#endif
-        )) == NULL)
-            panic(true, "linux: Failed to open module with path `%s`. Is the path correct?", module_path);
+        struct file_handle *module = uri_open_unread(module_path);
+        if (module == NULL) {
+            panic(
+                true, "linux: Failed to open module with path `%s`. Is the path correct?",
+                module_path
+            );
+        }
 
         // Align each module to 4 bytes so the kernel's initramfs unpacker,
         // which only accepts a raw cpio header at a 4-byte aligned offset,
         // can find concatenated archives.
-        size_t module_size = ALIGN_UP(module->size, 4,
-            panic(true, "linux: Total module size overflow"));
+        uint64_t module_size = ALIGN_UP(
+            module->size, 4, panic(true, "linux: Total module size overflow")
+        );
         size_of_all_modules = CHECKED_ADD(size_of_all_modules, module_size,
             panic(true, "linux: Total module size overflow"));
 
@@ -531,6 +717,10 @@ noreturn void linux_load(char *config, char *cmdline) {
     modules_mem_base = ALIGN_DOWN(modules_mem_base, 0x100000);
 
     for (;;) {
+        if (size_of_all_modules == 0) {
+            modules_mem_base = 0;
+            break;
+        }
         if (modules_mem_base < 0x100000) {
 #if defined(UEFI) && defined(__x86_64__)
             if (xlf_64bit_entry) {
@@ -564,14 +754,18 @@ noreturn void linux_load(char *config, char *cmdline) {
         size_t padded_size = ALIGN_UP(module_size, 4,
             panic(true, "linux: Total module size overflow"));
 
-        fread(modules[i], (void *)_modules_mem_base, 0, module_size);
-        memset((void *)(_modules_mem_base + module_size), 0,
-               padded_size - module_size);
+        // An empty module still needs a valid address for its hash and
+        // measurement, even when the initrd ends at 4GiB on IA-32.
+        uint8_t empty = 0;
+        void *data = module_size == 0 ? &empty : (void *)_modules_mem_base;
+        uri_read(modules[i], module_path, data);
+        memset(data + module_size, 0, padded_size - module_size);
 
 #if defined(UEFI)
         tpm_measure_path(TPM_PCR_BOOT_AUTH, TPM_EV_IPL, "module_path: ", module_path);
-        tpm_measure(TPM_PCR_LOADED_IMAGES, TPM_EV_IPL,
-                    (void *)_modules_mem_base, module_size, "module_path: ", module_path);
+        tpm_measure(
+            TPM_PCR_LOADED_IMAGES, TPM_EV_IPL, data, module_size, "module_path: ", module_path
+        );
 #endif
 
         _modules_mem_base += padded_size;
@@ -700,9 +894,18 @@ no_fb:;
     ///////////////////////////////////////
 #if defined(UEFI)
     linux_install_efi_tpm_event_log();
+#if defined(__x86_64__)
+    struct linux_efi_unaccepted_memory *unaccepted = NULL;
+    if (leaves_unaccepted) {
+        unaccepted = install_unaccepted_memory_table(unaccepted_base, unaccepted_top);
+    }
+#endif
+
     efi_leave_boot_services();
 
 #if defined(__x86_64__)
+    hand_over_unaccepted_memory(unaccepted);
+
     memcpy(&boot_params->efi_info.efi_loader_signature, "EL64", 4);
 #elif defined(__i386__)
     memcpy(&boot_params->efi_info.efi_loader_signature, "EL32", 4);
@@ -716,7 +919,7 @@ no_fb:;
     boot_params->efi_info.efi_memdesc_size    = efi_desc_size;
     boot_params->efi_info.efi_memdesc_version = efi_desc_ver;
 
-    boot_params->secure_boot = secure_boot_active ? 3 : 2;
+    boot_params->secure_boot = linux_secure_boot_mode();
 #endif
 
     ///////////////////////////////////////
@@ -788,7 +991,7 @@ no_fb:;
     irq_flush_type = IRQ_PIC_ONLY_FLUSH;
 
 #if defined(UEFI) && defined(__x86_64__)
-    if (use_64_bit_proto == true && xlf_64bit_entry) {
+    if (use_64_bit_proto) {
         flush_irqs();
         linux_spinup64((void *)kernel_load_addr + 0x200, boot_params);
     }

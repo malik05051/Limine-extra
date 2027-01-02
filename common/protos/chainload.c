@@ -292,7 +292,7 @@ noreturn void chainload(char *config, char *cmdline) {
         for (size_t i = 0; i < volume_index_i; i++) {
             p = volume_index[i];
 
-            if (!is_valid_mbr(p)) {
+            if (p->partition != 0 || p->is_optical || p->pxe || !is_valid_mbr(p)) {
                 continue;
             }
 
@@ -484,13 +484,14 @@ noreturn void chainload(char *config, char *cmdline) {
     bool saved_secure_boot_active = secure_boot_active;
     secure_boot_active = false;
 
-    struct file_handle *image;
-    if ((image = uri_open(image_path, MEMMAP_RESERVED, false
 #if defined(__i386__)
-        , NULL, NULL
+    struct file_handle *image = uri_open(image_path, MEMMAP_RESERVED, false, NULL, NULL);
+#else
+    struct file_handle *image = uri_open(image_path, MEMMAP_RESERVED, true);
 #endif
-    )) == NULL)
+    if (image == NULL) {
         panic(true, "efi: Failed to open image with path `%s`. Is the path correct?", image_path);
+    }
 
     secure_boot_active = saved_secure_boot_active;
 

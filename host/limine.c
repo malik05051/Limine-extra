@@ -232,7 +232,8 @@ static uint8_t *cache  = NULL;
 static FILE    *device = NULL;
 static size_t   block_size;
 
-static bool device_init(void) {
+static bool device_init(const char *path) {
+    static char buffer[4096];
     size_t guesses[] = { 512, 2048, 4096 };
 
     for (size_t i = 0; i < SIZEOF_ARRAY(guesses); i++) {
@@ -243,7 +244,18 @@ static bool device_init(void) {
         }
         cache = tmp;
 
-        rewind(device);
+        if (device != NULL) {
+            fclose(device);
+        }
+        device = fopen(path, "r+b");
+        if (device == NULL) {
+            perror_wrap("error: `%s`", path);
+            return false;
+        }
+        // The C library may fill the stream's whole buffer from the device: a
+        // larger one than the blocks hides a wrong guess, and a smaller one is
+        // refused. It can only be set before the stream is used.
+        setvbuf(device, buffer, _IOFBF, guesses[i]);
 
         size_t ret = fread(cache, guesses[i], 1, device);
         if (ret != 1) {
@@ -293,7 +305,9 @@ static bool device_flush_cache(void) {
     return true;
 }
 
-static bool device_cache_block(uint64_t block) {
+// probing is for a block that may lie past the end of the device, which is no
+// error then.
+static bool device_cache_block(uint64_t block, bool probing) {
     if (cached_block == block)
         return true;
 
@@ -303,7 +317,9 @@ static bool device_cache_block(uint64_t block) {
     }
 
     if (set_pos(device, block * block_size) != 0) {
-        perror_wrap("error: device_cache_block(): set_pos()");
+        if (!probing) {
+            perror_wrap("error: device_cache_block(): set_pos()");
+        }
         return false;
     }
 
@@ -312,7 +328,7 @@ static bool device_cache_block(uint64_t block) {
 
     size_t ret = fread(cache, block_size, 1, device);
     if (ret != 1) {
-        if (ferror(device)) {
+        if (!probing && ferror(device) != 0) {
             perror_wrap("error: device_cache_block(): fread()");
         }
         return false;
@@ -470,7 +486,7 @@ static bool device_read_raw(void *_buffer, uint64_t loc, size_t count) {
     while (progress < count) {
         uint64_t block = (loc + progress) / block_size;
 
-        if (!device_cache_block(block)) {
+        if (!device_cache_block(block, false)) {
             return false;
         }
 
@@ -521,7 +537,7 @@ skip_save:;
     while (progress < count) {
         uint64_t block = (loc + progress) / block_size;
 
-        if (!device_cache_block(block)) {
+        if (!device_cache_block(block, false)) {
             if (!uninstalling) {
                 free(ud->data);
                 ud->data = NULL;
@@ -672,6 +688,15 @@ static bool validate_or_force(uint64_t offset, bool force, bool *err) {
             device_write(hintc, offset + 3, 5);
         }
     }
+    device_read(hintc, offset + 3, 8);
+    if (memcmp(hintc, "EXFAT   ", 8) == 0) {
+        if (!force) {
+            return false;
+        } else {
+            memset(hintc, 0, 8);
+            device_write(hintc, offset + 3, 8);
+        }
+    }
     uint16_t hint16 = 0;
     device_read(&hint16, offset + 1080, sizeof(uint16_t));
     hint16 = ENDSWAP(hint16);
@@ -770,15 +795,21 @@ static bool gpt_entry_array_crc(uint64_t loc, uint64_t size, uint32_t *out) {
 // UEFI 2.11 section 5.3.2 requires four checks before a GPT may be used: the
 // signature, the header CRC, that MyLBA names the block the header was read
 // from, and the entry array CRC.
-static bool gpt_verify_header(const struct gpt_table_header *header,
-                              uint64_t header_lba, uint64_t lb_size,
-                              uint64_t device_blocks, uint64_t *budget) {
+static bool gpt_verify_header(
+    const struct gpt_table_header *header,
+    uint64_t header_lba,
+    uint64_t lb_size,
+    uint64_t device_blocks,
+    uint64_t *budget,
+    bool *found
+) {
     uint32_t header_size, entry_size, crc;
     uint64_t header_loc, array_loc, array_size;
 
     if (strncmp(header->signature, "EFI PART", 8) != 0) {
         return false;
     }
+    *found = true;
 
     if (ENDSWAP(header->revision) != 0x00010000) {
         return false;
@@ -868,7 +899,6 @@ static bool gpt_verify_header(const struct gpt_table_header *header,
 // The last byte, not the first: a medium ending mid-block carries no such block,
 // and the loader counts blocks by dividing the medium rather than by probing.
 static bool device_block_present(uint64_t block, uint64_t lb_size) {
-    uint8_t probe;
     uint64_t loc;
 
     if (mul_u64_overflow(block, lb_size, &loc)
@@ -878,11 +908,7 @@ static bool device_block_present(uint64_t block, uint64_t lb_size) {
 
     // The end of the medium is found by probing past it: a block device refuses
     // that seek where a regular file accepts it, and neither is an error here.
-    if (set_pos(device, loc) != 0) {
-        return false;
-    }
-
-    return fread(&probe, 1, 1, device) == 1;
+    return device_cache_block(loc / block_size, true);
 }
 
 static bool device_last_block(uint64_t lb_size, uint64_t *out) {
@@ -940,14 +966,21 @@ static bool gpt_protective_mbr(void) {
 // larger one keeps its alternate where the smaller one ended, so the block the
 // primary names is tried after the last block rather than instead of it: a
 // genuine alternate at the end wins over whatever a corrupt primary points at.
-static bool gpt_locate_header(struct gpt_table_header *header,
-                              uint64_t *lb_size_out, uint64_t *header_lba_out) {
+// *found tells whether there was any header, valid or not.
+static bool gpt_locate_header(
+    struct gpt_table_header *header,
+    uint64_t *lb_size_out,
+    uint64_t *header_lba_out,
+    bool *found
+) {
     // Probed, not taken from the device: the size a table was written for
     // belongs to the image. 2048 is optical, and matches device_init().
     uint64_t lb_guesses[] = { 512, 2048, 4096 };
     // A header that fails its array CRC has already paid for it, so the budget
     // covers the two locations the recovery rule names rather than one call.
     uint64_t budget = GPT_MAX_ARRAY_SIZE * 2;
+
+    *found = false;
 
     // A disk reformatted to MBR keeps the GPT the new table did not reach, and
     // LBA 0 is what says whether that GPT is still live.
@@ -966,7 +999,7 @@ static bool gpt_locate_header(struct gpt_table_header *header,
         }
 
         if (device_read_raw(header, lb_size, sizeof(*header))) {
-            if (gpt_verify_header(header, 1, lb_size, device_blocks, &budget)) {
+            if (gpt_verify_header(header, 1, lb_size, device_blocks, &budget, found)) {
                 *lb_size_out = lb_size;
                 *header_lba_out = 1;
                 return true;
@@ -1001,7 +1034,7 @@ static bool gpt_locate_header(struct gpt_table_header *header,
             }
 
             if (device_read_raw(header, loc, sizeof(*header))
-             && gpt_verify_header(header, candidates[j], lb_size, device_blocks, &budget)) {
+             && gpt_verify_header(header, candidates[j], lb_size, device_blocks, &budget, found)) {
                 *lb_size_out = lb_size;
                 *header_lba_out = candidates[j];
                 return true;
@@ -1074,8 +1107,8 @@ static int bios_install(int argc, char *argv[]) {
     bool uninstall_mode = false;
     const uint8_t *bootloader_img = binary_limine_hdd_bin_data;
     size_t   bootloader_file_size = sizeof(binary_limine_hdd_bin_data);
-    uint8_t  orig_mbr[70], timestamp[6];
     void *empty_lba = NULL;
+    const char *device_path = NULL;
     const char *part_ndx = NULL;
 
 #ifndef __BYTE_ORDER__
@@ -1119,31 +1152,31 @@ static int bios_install(int argc, char *argv[]) {
                 fprintf(stderr, "error: Uninstall data file has a zero-length name!\n");
                 return EXIT_FAILURE;
             }
-        } else if (device != NULL && argv[i][0] == '-') {
+        } else if (device_path != NULL && argv[i][0] == '-') {
             // A device path may begin with a dash where a partition index cannot.
             bios_install_usage();
             return EXIT_FAILURE;
         } else {
-            if (device != NULL) { // [GPT partition index]
+            // The device comes first, and then the GPT partition index.
+            if (device_path != NULL) {
                 if (part_ndx != NULL) {
                     bios_install_usage();
                     goto uninstall_mode_cleanup;
                 }
                 part_ndx = argv[i]; // TODO: Make this non-positional?
-            } else if ((device = fopen(argv[i], "r+b")) == NULL) { // <device>
-                perror_wrap("error: `%s`", argv[i]);
-                return EXIT_FAILURE;
+            } else {
+                device_path = argv[i];
             }
         }
     }
 
-    if (device == NULL) {
+    if (device_path == NULL) {
         fprintf(stderr, "error: No device specified\n");
         bios_install_usage();
         return EXIT_FAILURE;
     }
 
-    if (!device_init()) {
+    if (!device_init(device_path)) {
         goto uninstall_mode_cleanup;
     }
 
@@ -1170,10 +1203,11 @@ static int bios_install(int argc, char *argv[]) {
     struct gpt_table_header gpt_header;
     uint64_t lb_size = 0;
     uint64_t gpt_header_lba = 0;
+    bool gpt_found = false;
     bool gpt_from_alternate = false;
     uint32_t gpt_entry_count = 0;
 
-    if (gpt_locate_header(&gpt_header, &lb_size, &gpt_header_lba)) {
+    if (gpt_locate_header(&gpt_header, &lb_size, &gpt_header_lba, &gpt_found)) {
         gpt_from_alternate = gpt_header_lba != 1;
         gpt = 1;
         gpt_entry_count = ENDSWAP(gpt_header.number_of_partition_entries);
@@ -1601,7 +1635,11 @@ no_mbr_conv:;
 
         if (0) {
 part_too_low:
-            fprintf(stderr, "error: A partition's start sector is less than 63, aborting.\n");
+            if (gpt_found && gpt == 0) {
+                fprintf(stderr, "error: Found a GPT, but it is not valid, aborting.\n");
+            } else {
+                fprintf(stderr, "error: A partition's start sector is less than 63, aborting.\n");
+            }
             goto cleanup;
         }
 
@@ -1823,12 +1861,6 @@ bios_boot_autodetected:;
         fprintf(stderr, "Stage 2 to be located at byte offset 0x%" PRIx64 ".\n", stage2_loc);
     }
 
-    // Save original timestamp
-    device_read(timestamp, 218, 6);
-
-    // Save the original partition table of the device
-    device_read(orig_mbr, 440, 70);
-
     if ((uint64_t)bootloader_file_size - 512 > stage2_max) {
         fprintf(stderr, "error: Stage 2 needs %" PRIu64 " bytes at offset 0x%" PRIx64 ", but only\n",
                 (uint64_t)bootloader_file_size - 512, stage2_loc);
@@ -1837,8 +1869,12 @@ bios_boot_autodetected:;
         goto cleanup;
     }
 
-    // Write the bootsector from the bootloader to the device
-    device_write(&bootloader_img[0], 0, 512);
+    // Write the bootsector around the timestamp at 218 and the disk signature
+    // and partition table from 440 on, so that uninstalling, which undoes the
+    // writes made here, leaves them alone too.
+    device_write(&bootloader_img[0], 0, 218);
+    device_write(&bootloader_img[224], 224, 440 - 224);
+    device_write(&bootloader_img[510], 510, 2);
 
     // Write the rest of stage 2 to the device
     device_write(&bootloader_img[512], stage2_loc, bootloader_file_size - 512);
@@ -1846,12 +1882,6 @@ bios_boot_autodetected:;
     // Hardcode in the bootsector the location of stage 2
     stage2_loc = ENDSWAP(stage2_loc);
     device_write(&stage2_loc, 0x1a4, sizeof(uint64_t));
-
-    // Write back timestamp
-    device_write(timestamp, 218, 6);
-
-    // Write back the saved partition table to the device
-    device_write(orig_mbr, 440, 70);
 
     if (!device_flush_cache())
         goto cleanup;

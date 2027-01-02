@@ -22,6 +22,14 @@ FAKEGOP_NO_DISPLAY = 0x8
 FAKEGOP_NO_MODES = 0x10
 FAKEGOP_MODE1_UNWRITTEN = 0x20
 FAKEGOP_MODE1_CURRENT = 0x40
+FAKEGOP_EDID_DISCOVERED = 0x80
+FAKEGOP_EDID_ACTIVE_EMPTY = 0x100
+FAKEGOP_DISPLAY_LAST = 0x200
+FAKEGOP_EDID_BAD_CHECKSUM = 0x400
+FAKEGOP_EDID_BAD_HEADER = 0x800
+FAKEGOP_SHARED_PAGE = 0x1000
+FAKEGOP_EDID_HUGE = 0x2000
+FAKEGOP_EDID_TORN = 0x4000
 
 
 def boot_fake_gop(t, extra=''):
@@ -35,19 +43,20 @@ def boot_fake_gop(t, extra=''):
 
 
 def fake_edid():
-    """The probe's EDID: a header, version 1.3, and a first detailed timing
-    of 800x600."""
+    """The probe's EDID: a header, version 1.3, a first detailed timing of
+    800x600, and an extension block."""
     edid = bytearray(128)
     edid[0:8] = b'\0\xff\xff\xff\xff\xff\xff\0'
     edid[18:20] = b'\x01\x03'
     edid[54:62] = bytes((0x64, 0x19, 0x20, 0x00, 0x30, 0x58, 0x00, 0x20))
+    edid[126] = 1
     edid[127] = -sum(edid) & 0xff
-    return bytes(edid)
+    return bytes(edid) + b'\x02\x03\x04' + bytes(124) + b'\xf7'
 
 
 def fake_framebuffer(t, r):
     sizes, hashes = r.multi.get('framebuffer.edid_size', []), r.multi.get('framebuffer.edid_hash', [])
-    t.check(len(sizes) == 2 and sizes[1] == '128' and fnv1a(fake_edid()) in hashes,
+    t.check(len(sizes) == 2 and sizes[1] == '256' and fnv1a(fake_edid()) in hashes,
             f'[spec] the fake framebuffer\'s EDID passed on: sizes {sizes}')
     t.expect_eq(r.int('framebuffer.count'), 2, "the firmware's framebuffer and one fake: the second fake, "
                                                'over the same memory, left out')
@@ -74,10 +83,10 @@ def fakegop(flags):
     return f'fakegop:2:{flags:x}'
 
 
-def boot_fake_gop_only(t, flags):
+def boot_fake_gop_only(t, flags, extra=''):
     """The probe's two GOPs alone, the machine having no display of its own."""
     m = probe_then_limine(t, fakegop(flags),
-                          'timeout: 0\n' + entry('Test', path='boot():/boot/kernel.elf', cmdline='x'),
+                          'timeout: 0\n' + entry('Test', path='boot():/boot/kernel.elf', cmdline='x', extra=extra),
                           {'/boot/kernel.elf': HostFile(kernel_file(t, 'full'))}, display=False)
     r = t.kernel_report(m)
     check_report_clean(t, r)
@@ -98,6 +107,60 @@ def gop_not_started_or_refusing(t):
     fb = r.get('framebuffer.0', '')
     t.check(r.int('framebuffer.count') == 1 and fb and not fb.startswith('800x600'),
             f'the EDID mode refused, another taken: {fb}')
+
+
+@check(ports=UEFI_PORTS, tags=['limine-protocol', 'gop'])
+def gop_framebuffers_sharing_page(t):
+    """Two framebuffers with a 4KiB page in common, one of them mapped there by
+    a 2MiB page, are both mapped whole."""
+    r = boot_fake_gop_only(t, FAKEGOP_SHARED_PAGE, 'resolution: 1280x800')
+    t.expect_eq([fb.split()[0] for fb in r.indexed('framebuffer')], ['1280x800x32'] * 2, 'the framebuffers')
+
+
+@check(ports=UEFI_PORTS, tags=['limine-protocol', 'gop', 'hostile'])
+def gop_edid_discovered_only(t):
+    """[intent] Where firmware has no active EDID for a display, or an empty
+    one, the discovered EDID gives the mode, and is passed on."""
+    for what, flags in (('no active EDID', FAKEGOP_EDID_DISCOVERED),
+                        ('an empty one', FAKEGOP_EDID_DISCOVERED | FAKEGOP_EDID_ACTIVE_EMPTY)):
+        r = boot_fake_gop_only(t, flags)
+        t.expect_eq(r['framebuffer.0'], '800x600x32 pitch=3200 model=1 r=8:0 g=8:8 b=8:16', f'{what}: the EDID mode')
+        t.expect_eq(r['framebuffer.edid_hash'], fnv1a(fake_edid()), f'{what}: the EDID passed on')
+
+
+@check(ports=UEFI_PORTS, tags=['limine-protocol', 'gop', 'hostile'])
+def gop_edid_spoilt(t):
+    """[intent] An EDID whose checksum is wrong still gives the mode, and is
+    passed on as it is; one without the fixed header does neither."""
+    r = boot_fake_gop_only(t, FAKEGOP_EDID_BAD_CHECKSUM)
+    t.expect_eq(r['framebuffer.0'], '800x600x32 pitch=3200 model=1 r=8:0 g=8:8 b=8:16', 'wrong checksum: the EDID mode')
+    edid = bytearray(fake_edid())
+    edid[127] = (edid[127] + 1) & 0xff
+    t.expect_eq(r.get('framebuffer.edid_hash'), fnv1a(bytes(edid)), 'wrong checksum: the EDID passed on')
+    r = boot_fake_gop_only(t, FAKEGOP_EDID_BAD_HEADER)
+    t.expect_eq(r['framebuffer.0'].split()[0], '640x480x16', 'wrong header: the current mode')
+    t.expect_eq(r.int('framebuffer.edid_size'), 0, 'wrong header: no EDID passed on')
+
+
+@check(ports=UEFI_PORTS, tags=['limine-protocol', 'gop', 'hostile'],
+       each={'size': ('huge', 'torn')})
+def gop_edid_size_wrong(t, size):
+    """[intent] Of an EDID with a size that none has, too large or no whole number
+    of blocks, the base block is used, and passed on."""
+    r = boot_fake_gop_only(t, FAKEGOP_EDID_HUGE if size == 'huge' else FAKEGOP_EDID_TORN)
+    t.expect_eq(r['framebuffer.0'], '800x600x32 pitch=3200 model=1 r=8:0 g=8:8 b=8:16', 'the EDID mode')
+    t.expect_eq((r.int('framebuffer.edid_size'), r['framebuffer.edid_hash']), (128, fnv1a(fake_edid()[:128])),
+                'the EDID passed on')
+
+
+@check(ports=UEFI_PORTS, tags=['limine-protocol', 'gop', 'hostile'])
+def gop_without_device_path_last(t):
+    """[intent] A GOP on a handle without a device path, no display's own, is
+    listed before the display's, over the same framebuffer: the latter still
+    is the one taken, with its EDID, as Hyper has it."""
+    r = boot_fake_gop_only(t, FAKEGOP_DISPLAY_LAST)
+    t.expect_eq(r['framebuffer.0'], '800x600x32 pitch=3200 model=1 r=8:0 g=8:8 b=8:16', "the display's EDID mode")
+    t.expect_eq(r['framebuffer.edid_hash'], fnv1a(fake_edid()), "the display's EDID passed on")
 
 
 @check(ports=UEFI_PORTS, tags=['limine-protocol', 'gop', 'hostile'])
@@ -164,3 +227,19 @@ def gop_mode_information_unwritten(t):
     r = boot_fake_gop_only(t, FAKEGOP_MODE1_UNWRITTEN | FAKEGOP_MODE1_CURRENT)
     outputs_set_to_null(r, 'the current mode')
     t.expect_eq(r.flag('framebuffer.response'), False, 'no framebuffer response')
+
+
+@check(ports=['uefi-x86-64'], tags=['uefi', 'gop', 'gterm', 'multiboot1'])
+def gop_framebuffer_unmapped(t):
+    """A framebuffer that the firmware does not map shows Limine's menu, and
+    what it panics with once boot services are gone, here at a memory map with
+    more entries than Multiboot 1 takes."""
+    from cases.fb_quirks import wait_fake_text
+    from cases.multiboot import mb1_kernel
+    config = 'timeout: no\n' + entry('Test', protocol='multiboot1', path='boot():/kernel', cmdline='x')
+    m = probe_then_limine(t, 'fakegop:2 unmapgop fragment:180', config, {'/kernel': HostFile(mb1_kernel(t, 'video'))},
+                          display=False)
+    wait_fake_text(t, m, 'ARROWS', 800, 600, 3200)
+    m.press('ret')
+    wait_fake_text(t, m, 'Too many memory map entries', 800, 600, 3200)
+    t.require('K unmapgop=0' in m.stream('debugcon').text(), 'the firmware does not map the framebuffer')

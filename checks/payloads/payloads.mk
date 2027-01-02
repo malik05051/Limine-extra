@@ -1,80 +1,54 @@
-# Builds the executables and images the checks boot, as make
-# check-payloads has it: with the toolchain that builds Limine, for the ports
-# the build enabled.
+# make check-payloads runs this in the source tree, so that only BUILDDIR can
+# hold a character that is special to make or the shell.
 
 .SUFFIXES:
 .DELETE_ON_ERROR:
 
-SRCDIR ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
-OUT ?= $(SRCDIR)/checks-build
+override SPACE := $(subst ,, )
+override COMMA := ,
 
-CC := clang
-LD := ld.lld
-OBJCOPY := llvm-objcopy
-READELF := llvm-readelf
-# Clang takes its target as a flag, and GCC from its name.
-CC_IS_CLANG := yes
-ENABLED_PORTS := bios uefi-ia32 uefi-x86-64 uefi-aarch64 uefi-riscv64 uefi-loongarch64
+override MKESCAPE = $(subst $(SPACE),\ ,$(1))
+override SHESCAPE = $(subst ','\'',$(1))
 
-override PAYLOADS := $(SRCDIR)/checks/payloads
+override OUT := $(call MKESCAPE,$(BUILDDIR))
+override SH_OUT := '$(call SHESCAPE,$(BUILDDIR))'
+
+override PAYLOADS := checks/payloads
 override X86_PORTS := $(filter bios uefi-ia32 uefi-x86-64,$(ENABLED_PORTS))
-LIMINE_ARCHS ?= $(if $(X86_PORTS),x86_64) \
+override LIMINE_ARCHS := $(if $(X86_PORTS),x86_64) \
     $(patsubst uefi-%,%,$(filter uefi-aarch64 uefi-riscv64 uefi-loongarch64,$(ENABLED_PORTS)))
+override EFI_ARCHS := $(subst x86-64,x86_64,$(patsubst uefi-%,%,$(filter uefi-%,$(ENABLED_PORTS))))
 
-ifeq ($(CC_IS_CLANG),yes)
-override target = -target $(1)-unknown-none-elf
-override DIRECT_EXTERN := -fdirect-access-external-data
-override GOT_EXTERN := -fno-direct-access-external-data
-else
-override target :=
-override DIRECT_EXTERN := -mdirect-extern-access
-override GOT_EXTERN := -mno-direct-extern-access
-endif
+# configure names the flags after these, as in TEST_X86_64_CFLAGS.
+override NAME_ia32 := IA32
+override NAME_x86_64 := X86_64
+override NAME_aarch64 := AARCH64
+override NAME_riscv64 := RISCV64
+override NAME_loongarch64 := LOONGARCH64
 
-override COMMON_CFLAGS := \
-    -std=gnu11 \
-    -O2 \
-    -g \
-    -Wall \
-    -Wextra \
-    -Werror \
-    -ffreestanding \
-    -fno-stack-protector \
-    -fno-stack-check \
-    -fno-lto \
-    -fno-exceptions \
-    -fno-builtin \
-    -nostdinc \
-    -isystem $(SRCDIR)/freestanding-c-hdrs/include \
-    -I $(SRCDIR)/limine-protocol/include
+override CPPFLAGS := -nostdinc -isystem freestanding-c-hdrs/include -MD -MP
 
-override CFLAGS_x86_64 := $(call target,x86_64) -m64 -march=x86-64 -mgeneral-regs-only -mno-red-zone
-override CFLAGS_aarch64 := $(call target,aarch64) -mcpu=generic -march=armv8-a+nofp+nosimd \
-    -mno-outline-atomics
-override CFLAGS_riscv64 := $(call target,riscv64) -march=rv64imac_zicsr_zifencei -mabi=lp64 \
-    -mcmodel=medany -mno-relax
-override CFLAGS_loongarch64 := $(call target,loongarch64) -march=loongarch64 -mabi=lp64s -msoft-float \
-    $(DIRECT_EXTERN)
-
-override STATIC_CFLAGS_x86_64 := -fno-PIC -mcmodel=kernel
-override STATIC_CFLAGS_aarch64 := -fno-PIC
-override STATIC_CFLAGS_riscv64 := -fno-PIC
-override STATIC_CFLAGS_loongarch64 := -fno-PIC
-
-# Per layout beyond static: compiler and link flags. A shared object reaches
-# its global symbols through the dynamic symbol table.
+override LAYOUT_CFLAGS_static := -fno-PIC
+override LAYOUT_CFLAGS_static_x86_64 := -mcmodel=kernel
+override LAYOUT_LDFLAGS_static := -static
 override LAYOUT_CFLAGS_pie := -fPIE
+override LAYOUT_LDFLAGS_pie := -pie -z text
+override LAYOUT_CFLAGS_pielow := -fPIE
+override LAYOUT_LDFLAGS_pielow := -pie -z text
 override LAYOUT_CFLAGS_pierelr := -fPIE
+override LAYOUT_LDFLAGS_pierelr := -pie -z text
+override LAYOUT_LDFLAGS_pierelr_x86_64 := $(TEST_X86_64_RELR_LDFLAGS)
+override LAYOUT_LDFLAGS_pierelr_aarch64 := $(TEST_AARCH64_RELR_LDFLAGS)
+override LAYOUT_LDFLAGS_pierelr_riscv64 := $(TEST_RISCV64_RELR_LDFLAGS)
+override LAYOUT_LDFLAGS_pierelr_loongarch64 := $(TEST_LOONGARCH64_RELR_LDFLAGS)
 override LAYOUT_CFLAGS_shared := -fPIC
-override SHARED_CFLAGS_loongarch64 := $(GOT_EXTERN)
-override LAYOUT_LDFLAGS_pie := -pie --no-dynamic-linker -z text
-override LAYOUT_LDFLAGS_pierelr := -pie --no-dynamic-linker -z text -z pack-relative-relocs
-override LAYOUT_LDFLAGS_shared := -shared -z text -e _start
+override LAYOUT_LDFLAGS_shared := -shared -z text
+override LAYOUT_CFLAGS_shared_loongarch64 := $(TEST_LOONGARCH64_GOT_CFLAGS)
 
-override LDFLAGS_x86_64 := -m elf_x86_64
-override LDFLAGS_aarch64 := -m aarch64elf
-override LDFLAGS_riscv64 := -m elf64lriscv --no-relax
-override LDFLAGS_loongarch64 := -m elf64loongarch
+override NASM_WARNINGS := -Wall -w-unknown-warning -w-reloc $(WERROR_FLAG)
+override NASM_FLAT := $(NASM) -f bin $(NASM_WARNINGS)
+# With -g from nasm before 2.16, LLD cannot link the Multiboot 2 kernels.
+override NASM_ELF = $(NASM) -f $(1) $(NASM_WARNINGS)
 
 # The highest paging mode in the protocol's numbering, per architecture.
 override PAGING_TOP_x86_64 := 1
@@ -82,8 +56,8 @@ override PAGING_TOP_aarch64 := 1
 override PAGING_TOP_riscv64 := 2
 override PAGING_TOP_loongarch64 := 0
 
-# Variant name, layout (static, pie, pierelr or shared), extra defines. Paging
-# values below that use $(ARCH) are expanded per architecture.
+# Variant name, layout (static, pie, pielow, pierelr, or shared), extra
+# defines. Paging values below that use $(ARCH) are expanded per architecture.
 override LIMINE_VARIANTS := \
     full:static: \
     pie:pie: \
@@ -99,6 +73,7 @@ override LIMINE_VARIANTS := \
     noentry:static:-DTEST_ENTRY_REQUEST=0 \
     nomp:static:-DTEST_MP_FLAGS=-1 \
     noflanterm:static:-DTEST_FLANTERM_REQUEST=0 \
+    noexecfile:static:-DTEST_NO_EXECUTABLE_FILE_REQUEST=1 \
     nokeepiommu:static:-DTEST_KEEP_IOMMU_REQUEST=0 \
     x2apic:static:-DTEST_MP_FLAGS=1 \
     nopaging:static:-DTEST_PAGING_REV=-1 \
@@ -125,172 +100,161 @@ override LIMINE_VARIANTS := \
     reqs1:static:-DTEST_BASE_REVISION=1,-DTEST_REQS_SECTION=1 \
     reqsmax:static:-DTEST_BASE_REVISION=0,-DTEST_REQS_SECTION=2 \
     piereqs0:pie:-DTEST_BASE_REVISION=0,-DTEST_REQS_SECTION=1,-DTEST_DUPLICATE_REQUEST=1 \
+    piealigned:pielow:-DTEST_ALIGNED_DATA=0x10000 \
     pierelr:pierelr: \
     shared:shared:-DTEST_SYMBOLS=1
-
-override LIMINE_SRCS := kernel.c lib.c fdt.c tpm.c
 
 .PHONY: all
 all: limine-kernels efi-probes linux-stubs $(if $(X86_PORTS),multiboot-kernels) \
     $(if $(filter bios,$(ENABLED_PORTS)),bios-payloads)
 
-override define limine_variant
-# $(1) arch, $(2) name, $(3) layout, $(4) defines
-override OBJS_$(1)_$(2) := $$(addprefix $(OUT)/limine/$(1)/$(2)/,$$(LIMINE_SRCS:.c=.o) arch_$(1).o entry_$(1).o)
+# Files depend on records of the variables that they use, as in common.mk.
+override VARS := CC_FOR_TARGET LD_FOR_TARGET OBJCOPY_FOR_TARGET CPPFLAGS NASM_FLAT NASM_ELF \
+    $(foreach v,TEST_I686 $(foreach a,$(LIMINE_ARCHS),TEST_$(NAME_$(a))) \
+        $(foreach a,$(EFI_ARCHS),TEST_UEFI_$(NAME_$(a))), \
+        $(addprefix $(v)_,CFLAGS LDFLAGS GOT_CFLAGS RELR_LDFLAGS))
+override VARSFILES = $(addprefix $(OUT)/vars/,$(1))
+override CHANGED_VARS := $(foreach v,$(VARS),$(shell printf '%s\n' '$(call SHESCAPE,$($(v)))' | cmp -s - $(SH_OUT)/vars/$(v) 2>/dev/null || echo $(v)))
+.PHONY: FORCE
+FORCE:
+$(call VARSFILES,$(CHANGED_VARS)): FORCE
+$(call VARSFILES,$(VARS)): $(PAYLOADS)/payloads.mk
+	@$(MKDIR_P) $(SH_OUT)/vars
+	@printf '%s\n' '$(call SHESCAPE,$($(lastword $(subst /, ,$@))))' >'$(call SHESCAPE,$@)'
 
-$(OUT)/limine/$(1)/$(2)/%.o: $(PAYLOADS)/limine/%.c $(wildcard $(PAYLOADS)/limine/*.h) $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	$$(CC) $$(COMMON_CFLAGS) $$(CFLAGS_$(1)) $$(if $$(filter static,$(3)),$$(STATIC_CFLAGS_$(1)),$$(LAYOUT_CFLAGS_$(3))) \
-		$$(if $$(filter shared,$(3)),$$(SHARED_CFLAGS_$(1))) -DTEST_VARIANT='"$(2)"' $$(subst TOP,$$(PAGING_TOP_$(1)),$$(subst $$(COMMA), ,$(4))) -c $$< -o $$@
+# $(1) program, $(2) object directory, $(3) flag variable prefix, $(4) linker
+# script, $(5) sources, $(6) macros, $(7) C flags, $(8) linker flags
+override define program
+$$(OUT)/$(2)/%.c.o: %.c
+	$$(MKDIR_P) $$(SH_OUT)/$(2)/$$(dir $$*)
+	$$(CC_FOR_TARGET) $$($(3)_CFLAGS) $(7) $$(CPPFLAGS) $(6) -c $$< -o $$(SH_OUT)/$(2)/$$*.c.o
 
-$(OUT)/limine/$(1)/$(2)/%.o: $(PAYLOADS)/limine/%.S $(PAYLOADS)/limine/state.h $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	$$(CC) $$(COMMON_CFLAGS) $$(CFLAGS_$(1)) $$(if $$(filter static,$(3)),$$(STATIC_CFLAGS_$(1)),$$(LAYOUT_CFLAGS_$(3))) \
-		$$(if $$(filter shared,$(3)),$$(SHARED_CFLAGS_$(1))) -c $$< -o $$@
+$$(OUT)/$(2)/%.S.o: %.S
+	$$(MKDIR_P) $$(SH_OUT)/$(2)/$$(dir $$*)
+	$$(CC_FOR_TARGET) $$($(3)_CFLAGS) $(7) $$(CPPFLAGS) $(6) -c $$< -o $$(SH_OUT)/$(2)/$$*.S.o
 
-$(OUT)/limine/$(1)/$(2)/linker.ld: $(PAYLOADS)/limine/linker.ld.in
-	mkdir -p $$(@D)
-	$$(CC) -E -P -x c -undef -DBASE=$$(if $$(filter static,$(3)),0xffffffff80000000,0) -DPIE=$$(if $$(filter static,$(3)),0,1) $$< -o $$@
+# Without -MT, nasm before 2.16 can crash on a path with two blanks in a row.
+$$(OUT)/$(2)/%.asm.o: %.asm
+	$$(MKDIR_P) $$(SH_OUT)/$(2)/$$(dir $$*)
+	$$(call NASM_ELF,$(if $(filter TEST_I686,$(3)),elf32,elf64)) $(6) -MD $$(SH_OUT)/$(2)/$$*.asm.d -MP \
+		-MT '$$(call SHESCAPE,$$(call MKESCAPE,$$@))' $$< \
+		-o $$(SH_OUT)/$(2)/$$*.asm.o
 
-$(OUT)/limine/$(1)/$(2).elf: $$(OBJS_$(1)_$(2)) $(OUT)/limine/$(1)/$(2)/linker.ld
-	$$(LD) $$(LDFLAGS_$(1)) -nostdlib -z max-page-size=0x1000 -z noexecstack \
-		$$(if $$(filter static,$(3)),-static,$$(LAYOUT_LDFLAGS_$(3))) \
-		-T $(OUT)/limine/$(1)/$(2)/linker.ld $$(OBJS_$(1)_$(2)) -o $$@
+# GNU make 3.81 ignores a pattern rule with an escaped space in a prerequisite,
+# so the records cannot go in the rules above.
+$(patsubst %,$$(OUT)/$(2)/%.o,$(filter-out %.asm,$(5))): \
+    $$(call VARSFILES,CC_FOR_TARGET CPPFLAGS $(3)_CFLAGS $(3)_GOT_CFLAGS)
+$(patsubst %,$$(OUT)/$(2)/%.o,$(filter %.asm,$(5))): $$(call VARSFILES,NASM_ELF)
 
-override LIMINE_ELFS += $(OUT)/limine/$(1)/$(2).elf
+$$(OUT)/$(1): $(4) $(patsubst %,$$(OUT)/$(2)/%.o,$(5)) \
+    $$(call VARSFILES,LD_FOR_TARGET $(3)_LDFLAGS $(3)_RELR_LDFLAGS)
+	$$(LD_FOR_TARGET) $$($(3)_LDFLAGS) $(8) -T '$$(call SHESCAPE,$$<)' \
+		$(patsubst %,$$(SH_OUT)/$(2)/%.o,$(5)) -o $$(SH_OUT)/$(1)
+
+override HEADER_DEPS += $(patsubst %,$$(OUT)/$(2)/%.d,$(5))
 endef
 
-override COMMA := ,
+# $(1) image, $(2) program
+override define flat_image
+$$(OUT)/$(1): $$(OUT)/$(2) $$(call VARSFILES,OBJCOPY_FOR_TARGET)
+	$$(OBJCOPY_FOR_TARGET) -O binary $$(SH_OUT)/$(2) $$(SH_OUT)/$(1)
+endef
 
-$(foreach a,$(LIMINE_ARCHS),$(foreach v,$(LIMINE_VARIANTS),$(eval $(call limine_variant,$(a),$(word 1,$(subst :, ,$(v))),$(word 2,$(subst :, ,$(v))),$(word 3,$(subst :, ,$(v)))))))
+# $(1) image, $(2) source, $(3) macros
+override define nasm_image
+$$(OUT)/$(1): $(PAYLOADS)/$(2) $$(call VARSFILES,NASM_FLAT)
+	$$(MKDIR_P) $$(SH_OUT)/$(dir $(1))
+	$$(NASM_FLAT) $(3) -MD $$(SH_OUT)/$(1).d -MP -MT '$$(call SHESCAPE,$$(call MKESCAPE,$$@))' $$< -o $$(SH_OUT)/$(1)
+
+override HEADER_DEPS += $$(OUT)/$(1).d
+endef
+
+$(OUT)/limine/static.ld: override LAYOUT_MACROS := -DBASE=0xffffffff80000000 -DPIE=0
+$(OUT)/limine/pie.ld: override LAYOUT_MACROS := -DBASE=0 -DPIE=1
+$(OUT)/limine/pielow.ld: override LAYOUT_MACROS := -DBASE=0x3000 -DPIE=1
+$(OUT)/limine/static.ld $(OUT)/limine/pie.ld $(OUT)/limine/pielow.ld: \
+    $(PAYLOADS)/limine/linker.ld.in $(call VARSFILES,CC_FOR_TARGET)
+	$(MKDIR_P) $(SH_OUT)/limine
+	$(CC_FOR_TARGET) -E -P -x c -undef $(LAYOUT_MACROS) $< -o '$(call SHESCAPE,$@)'
+
+# $(1) arch, $(2) name, $(3) layout, $(4) defines
+override limine_variant = $(eval $(call program,limine/$(1)/$(2).elf,limine/$(1)/$(2),TEST_$(NAME_$(1)), \
+    $$(OUT)/limine/$(if $(filter static pielow,$(3)),$(3),pie).ld, \
+    $(addprefix $(PAYLOADS)/limine/,kernel.c lib.c fdt.c tpm.c arch_$(1).c entry_$(1).S), \
+    -DTEST_VARIANT='"$(2)"' $(subst TOP,$(PAGING_TOP_$(1)),$(subst $(COMMA), ,$(4))), \
+    $(LAYOUT_CFLAGS_$(3)) $(LAYOUT_CFLAGS_$(3)_$(1)) -I limine-protocol/include, \
+    $(LAYOUT_LDFLAGS_$(3)) $(LAYOUT_LDFLAGS_$(3)_$(1))))
+
+# Not every linker can pack relative relocations.
+override VARIANTS_FOR = $(filter-out $(if $(LAYOUT_LDFLAGS_pierelr_$(1)),,pierelr:%),$(LIMINE_VARIANTS))
+
+$(foreach a,$(LIMINE_ARCHS),$(foreach v,$(call VARIANTS_FOR,$(a)),$(call limine_variant,$(a),$(word 1,$(subst :, ,$(v))),$(word 2,$(subst :, ,$(v))),$(word 3,$(subst :, ,$(v))))))
 
 .PHONY: limine-kernels
-limine-kernels: $(LIMINE_ELFS)
+limine-kernels: $(foreach a,$(LIMINE_ARCHS),$(foreach v,$(call VARIANTS_FOR,$(a)),$(OUT)/limine/$(a)/$(firstword $(subst :, ,$(v))).elf))
 
-# The EFI probe, for every UEFI target, built the way Limine builds itself:
-# PicoEFI's entry stub, self-relocator and linker script.
-override EFI_TARGETS := $(subst x86-64,x86_64,$(patsubst uefi-%,%,$(filter uefi-%,$(ENABLED_PORTS))))
+# Release tarballs have freestanding-lgrt only as the copy in common/.
+override efi_probe = $(eval $(call program,efi/$(1)/efiprobe.elf,efi/$(1),TEST_UEFI_$(NAME_$(1)), \
+    picoefi/src/$(1)/link_script.lds, \
+    $(addprefix picoefi/src/$(1)/,entry.S reloc.c) $(addprefix $(PAYLOADS)/efi/,efiprobe.c mem.c) \
+        $(if $(filter x86_64,$(1)),$(PAYLOADS)/efi/efiprobe_entry.S) \
+        common/freestanding-lgrt.s2.c, \
+    ,-fno-stack-protector -I picoefi/include,))$(eval $(call flat_image,efi/$(1)/efiprobe.efi,efi/$(1)/efiprobe.elf))
 
-override EFI_CFLAGS_x86_64 := $(call target,x86_64) -m64 -march=x86-64 -mgeneral-regs-only -mno-red-zone
-override EFI_CFLAGS_ia32 := $(call target,i686) -m32 -march=i686 -mgeneral-regs-only -malign-double
-override EFI_CFLAGS_aarch64 := $(call target,aarch64) -mgeneral-regs-only
-override EFI_CFLAGS_riscv64 := $(call target,riscv64) -march=rv64imac_zicsr_zifencei -mabi=lp64 -mno-relax
-override EFI_CFLAGS_loongarch64 := $(call target,loongarch64) -march=loongarch64 -mabi=lp64s -msoft-float \
-    $(DIRECT_EXTERN)
-
-override EFI_LDFLAGS_x86_64 := -m elf_x86_64
-override EFI_LDFLAGS_ia32 := -m elf_i386
-override EFI_LDFLAGS_aarch64 := -m aarch64elf
-override EFI_LDFLAGS_riscv64 := -m elf64lriscv --no-relax
-override EFI_LDFLAGS_loongarch64 := -m elf64loongarch
-
-override EFI_COMMON_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-stack-protector \
-    -fno-stack-check -fno-lto -fno-exceptions -fPIE -fshort-wchar -nostdinc \
-    -isystem $(SRCDIR)/freestanding-c-hdrs/include -I $(SRCDIR)/picoefi/include
-
-override define efi_target
-$(OUT)/efi/$(1)/%.o: $(PAYLOADS)/efi/%.c $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	$$(CC) $$(EFI_COMMON_CFLAGS) $$(EFI_CFLAGS_$(1)) -c $$< -o $$@
-
-$(OUT)/efi/$(1)/entry.o: $(SRCDIR)/picoefi/src/$(1)/entry.S
-	mkdir -p $$(@D)
-	$$(CC) $$(EFI_COMMON_CFLAGS) $$(EFI_CFLAGS_$(1)) -c $$< -o $$@
-
-$(OUT)/efi/$(1)/reloc.o: $(SRCDIR)/picoefi/src/$(1)/reloc.c
-	mkdir -p $$(@D)
-	$$(CC) $$(EFI_COMMON_CFLAGS) $$(EFI_CFLAGS_$(1)) -c $$< -o $$@
-
-# The copy bootstrap leaves in common/, which release tarballs keep.
-$(OUT)/efi/$(1)/lgrt.o: $(SRCDIR)/common/freestanding-lgrt.s2.c
-	mkdir -p $$(@D)
-	$$(CC) $$(EFI_COMMON_CFLAGS) $$(EFI_CFLAGS_$(1)) -Wno-error -c $$< -o $$@
-
-$(OUT)/efi/$(1)/efiprobe.elf: $(addprefix $(OUT)/efi/$(1)/,entry.o reloc.o efiprobe.o mem.o lgrt.o)
-	$$(LD) $$(EFI_LDFLAGS_$(1)) -nostdlib -pie -z text -z max-page-size=0x1000 --hash-style=gnu \
-		-z pack-relative-relocs -T $(SRCDIR)/picoefi/src/$(1)/link_script.lds $$^ -o $$@
-
-$(OUT)/efi/$(1)/efiprobe.efi: $(OUT)/efi/$(1)/efiprobe.elf
-	$$(OBJCOPY) -O binary $$< $$@
-
-override EFI_PROBES += $(OUT)/efi/$(1)/efiprobe.efi
-endef
-
-$(foreach t,$(EFI_TARGETS),$(eval $(call efi_target,$(t))))
+$(foreach a,$(EFI_ARCHS),$(call efi_probe,$(a)))
 
 .PHONY: efi-probes
-efi-probes: $(EFI_PROBES)
+efi-probes: $(foreach a,$(EFI_ARCHS),$(OUT)/efi/$(a)/efiprobe.efi)
 
 # Linux stand-ins: an Image for each non-x86 architecture. The arm64 one comes
 # in two flavours of the header's physical placement flag, the riscv64 one
-# also with a header version Limine refuses.
-override LINUX_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector \
-    -fno-stack-check -fno-lto -fno-exceptions -fPIE -fvisibility=hidden -nostdinc \
-    -isystem $(SRCDIR)/freestanding-c-hdrs/include
-override LINUX_CFLAGS_aarch64 := $(CFLAGS_aarch64) -mstrict-align -mgeneral-regs-only
-override LINUX_CFLAGS_riscv64 := $(CFLAGS_riscv64)
-override LINUX_CFLAGS_loongarch64 := $(CFLAGS_loongarch64)
+# also with a header version Limine refuses. Flavour: arch, name, defines.
+override LINUX_FLAVOURS := \
+    aarch64:default:-DIMAGE_FLAGS=0x2 \
+    aarch64:anywhere:-DIMAGE_FLAGS=0xa \
+    riscv64:default: \
+    riscv64:proto01:-DIMAGE_VERSION=0x1 \
+    loongarch64:default:
+override LINUX_FLAVOURS := $(filter $(addsuffix :%,$(LIMINE_ARCHS)),$(LINUX_FLAVOURS))
 
-override define linux_stub
-$(OUT)/linux/$(1)/$(2)/stub.o: $(PAYLOADS)/linux/stub.c $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	$$(CC) $$(LINUX_CFLAGS) $$(LINUX_CFLAGS_$(1)) -c $$< -o $$@
+# Images run wherever they are loaded, so they need -fPIE. With the MMU off,
+# AArch64 also faults on unaligned accesses.
+# $(1) arch, $(2) name, $(3) defines
+override linux_stub = $(eval $(call program,linux/$(1)/$(2)/Image.elf,linux/$(1)/$(2),TEST_$(NAME_$(1)), \
+    $(PAYLOADS)/linux/stub.ld,$(addprefix $(PAYLOADS)/linux/,head_$(1).S stub.c) \
+        $(if $(filter aarch64,$(1)),$(addprefix $(PAYLOADS)/,realm.c realm_smc.S)),$(3), \
+    $(if $(filter aarch64,$(1)),-mstrict-align -I $(PAYLOADS)) -fPIE -fvisibility=hidden, \
+    -static --defsym=LOAD_OFFSET=0x200000))$(eval $(call flat_image,linux/$(1)/$(2)/Image,linux/$(1)/$(2)/Image.elf))
 
-$(OUT)/linux/$(1)/$(2)/head.o: $(PAYLOADS)/linux/head_$(1).S $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	$$(CC) $$(LINUX_CFLAGS) $$(LINUX_CFLAGS_$(1)) $(3) -c $$< -o $$@
-
-$(OUT)/linux/$(1)/$(2)/Image.elf: $(OUT)/linux/$(1)/$(2)/head.o $(OUT)/linux/$(1)/$(2)/stub.o $(PAYLOADS)/linux/stub.ld
-	$$(LD) $$(LDFLAGS_$(1)) -nostdlib -static -z max-page-size=0x1000 --defsym=LOAD_OFFSET=0x200000 \
-		-T $(PAYLOADS)/linux/stub.ld $(OUT)/linux/$(1)/$(2)/head.o $(OUT)/linux/$(1)/$(2)/stub.o -o $$@
-
-$(OUT)/linux/$(1)/$(2)/Image: $(OUT)/linux/$(1)/$(2)/Image.elf
-	$$(OBJCOPY) -O binary $$< $$@
-
-override LINUX_STUBS += $(OUT)/linux/$(1)/$(2)/Image
-endef
-
-ifneq ($(filter aarch64,$(LIMINE_ARCHS)),)
-$(eval $(call linux_stub,aarch64,default,-DIMAGE_FLAGS=0x2))
-$(eval $(call linux_stub,aarch64,anywhere,-DIMAGE_FLAGS=0xa))
-endif
-ifneq ($(filter riscv64,$(LIMINE_ARCHS)),)
-$(eval $(call linux_stub,riscv64,default,))
-$(eval $(call linux_stub,riscv64,proto01,-DIMAGE_VERSION=0x1))
-endif
-ifneq ($(filter loongarch64,$(LIMINE_ARCHS)),)
-$(eval $(call linux_stub,loongarch64,default,))
-endif
-
+$(foreach f,$(LINUX_FLAVOURS),$(call linux_stub,$(word 1,$(subst :, ,$(f))),$(word 2,$(subst :, ,$(f))),$(word 3,$(subst :, ,$(f)))))
 
 # The x86 bzImage stand-in: position independent 32-bit and 64-bit builds
-# behind the real-mode header.
-override X86_STUB_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector \
-    -fno-stack-check -fno-lto -fno-exceptions -mgeneral-regs-only -nostdinc \
-    -isystem $(SRCDIR)/freestanding-c-hdrs/include
+# behind the real-mode header. $(1) part, $(2) flag variable prefix, $(3) bits,
+# $(4) further sources
+override define x86_part
+$(call program,linux/x86/part_$(1).elf,linux/x86/part_$(1),$(2),$(PAYLOADS)/linux/x86_part.ld, \
+    $(addprefix $(PAYLOADS)/,linux/x86_entry$(3).asm linux/x86_stub.c $(4)),,-fPIE -I $(PAYLOADS),-pie -z text --defsym=PART_BASE=0)
 
-$(OUT)/linux/x86/part_a.bin: $(PAYLOADS)/linux/x86_stub.c $(PAYLOADS)/linux/x86_entry32.asm $(PAYLOADS)/linux/x86_part.ld
-	mkdir -p $(@D)
-	$(CC) $(X86_STUB_CFLAGS) $(call target,i686) -m32 -march=i686 -fPIE -c $< -o $(@D)/stub32.o
-	nasm -f elf32 -Wall -w-reloc -Werror $(PAYLOADS)/linux/x86_entry32.asm -o $(@D)/entry32.o
-	$(LD) -m elf_i386 -nostdlib -pie -z text --no-dynamic-linker --defsym=PART_BASE=0 \
-		-T $(PAYLOADS)/linux/x86_part.ld $(@D)/entry32.o $(@D)/stub32.o -o $(@D)/part_a.elf
-	@if $(READELF) -r $(@D)/part_a.elf | grep -q R_386; then \
-		echo 'the 32-bit stub part needs relocating' >&2; exit 1; fi
-	$(OBJCOPY) -O binary $(@D)/part_a.elf $@
+$$(OUT)/linux/x86/part_$(1).bin: $$(OUT)/linux/x86/part_$(1).elf \
+    $$(call VARSFILES,OBJCOPY_FOR_TARGET)
+	@if $$(READELF_FOR_TARGET) -r $$(SH_OUT)/linux/x86/part_$(1).elf | $$(GREP) -q ' R_'; then \
+		echo 'the $(3)-bit stub part needs relocating' >&2; exit 1; fi
+	$$(OBJCOPY_FOR_TARGET) -O binary $$(SH_OUT)/linux/x86/part_$(1).elf $$(SH_OUT)/linux/x86/part_$(1).bin
+endef
 
-$(OUT)/linux/x86/part_b.bin: $(PAYLOADS)/linux/x86_stub.c $(PAYLOADS)/linux/x86_entry64.asm $(PAYLOADS)/linux/x86_part.ld
-	mkdir -p $(@D)
-	$(CC) $(X86_STUB_CFLAGS) $(call target,x86_64) -m64 -march=x86-64 -mno-red-zone -fPIE -c $< -o $(@D)/stub64.o
-	nasm -f elf64 -Wall -w-reloc -Werror $(PAYLOADS)/linux/x86_entry64.asm -o $(@D)/entry64.o
-	$(LD) -m elf_x86_64 -nostdlib -pie -z text --no-dynamic-linker --defsym=PART_BASE=0 \
-		-T $(PAYLOADS)/linux/x86_part.ld $(@D)/entry64.o $(@D)/stub64.o -o $(@D)/part_b.elf
-	@if $(READELF) -r $(@D)/part_b.elf | grep -q R_X86_64; then \
-		echo 'the 64-bit stub part needs relocating' >&2; exit 1; fi
-	$(OBJCOPY) -O binary $(@D)/part_b.elf $@
+$(eval $(call x86_part,a,TEST_I686,32))
+$(eval $(call x86_part,b,TEST_X86_64,64,cc.c cc_entry.S))
 
-$(OUT)/linux/x86/pm.bin: $(PAYLOADS)/linux/x86_pm.asm $(OUT)/linux/x86/part_a.bin $(OUT)/linux/x86/part_b.bin
-	nasm -f bin -Wall -w-reloc -Werror -i $(OUT)/linux/x86/ $< -o $@
+# $(1) image, $(2) source, $(3) macros
+override define x86_image
+# nasm before 2.15 takes only ASCII paths in an incbin, so run it in linux/x86.
+$$(OUT)/linux/x86/$(1): $(PAYLOADS)/linux/$(2) $$(call VARSFILES,NASM_FLAT)
+	$$(MKDIR_P) $$(SH_OUT)/linux/x86/$(dir $(1))
+	src="$$$$(pwd -P)" && cd $$(SH_OUT)/linux/x86 && $$(NASM_FLAT) $(3) "$$$$src"/$$< -o $(1)
+endef
+
+$(OUT)/linux/x86/pm.bin: $(OUT)/linux/x86/part_a.bin $(OUT)/linux/x86/part_b.bin
+$(eval $(call x86_image,pm.bin,x86_pm.asm,))
 
 # Variant: version, loadflags, xloadflags, relocatable, preferred address,
 # initrd_addr_max.
@@ -298,47 +262,63 @@ override X86_BZIMAGE_VARIANTS := \
     default:0x020f:0x21:0:1:0x1000000:0x37ffffff \
     nonreloc:0x020f:0x21:0:0:0x1000000:0x37ffffff \
     proto209:0x0209:0x21:0:0:0:0x37ffffff \
+    below4g:0x020f:0x21:1:1:0x1000000:0x37ffffff \
     above4g:0x020f:0x21:3:1:0x100000000:0x37ffffff \
     lowinitrd:0x020f:0x21:0:1:0x1000000:0x07ffffff \
     proto201:0x0201:0x21:0:1:0x1000000:0x37ffffff \
     nohigh:0x020f:0x20:0:1:0x1000000:0x37ffffff
+override X86_BZIMAGES := $(foreach v,$(X86_BZIMAGE_VARIANTS),$(OUT)/linux/x86/$(firstword $(subst :, ,$(v)))/bzImage)
 
-override define x86_bzimage
-$(OUT)/linux/x86/$(1)/bzImage: $(PAYLOADS)/linux/x86_head.asm $(OUT)/linux/x86/pm.bin $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	nasm -f bin -Wall -w-reloc -Werror -i $(OUT)/linux/x86/ -DVERSION=$(2) -DLOADFLAGS=$(3) -DXLOADFLAGS=$(4) \
-		-DRELOCATABLE=$(5) -DPREF_ADDRESS=$(6) -DINITRD_ADDR_MAX=$(7) $$< -o $$@
+override x86_bzimage = $(eval $(call x86_image,$(1)/bzImage,x86_head.asm, \
+    -DVERSION=$(2) -DLOADFLAGS=$(3) -DXLOADFLAGS=$(4) -DRELOCATABLE=$(5) -DPREF_ADDRESS=$(6) -DINITRD_ADDR_MAX=$(7)))
 
-override X86_BZIMAGES += $(OUT)/linux/x86/$(1)/bzImage
-endef
-
-$(foreach v,$(X86_BZIMAGE_VARIANTS),$(eval $(call x86_bzimage,$(word 1,$(subst :, ,$(v))),$(word 2,$(subst :, ,$(v))),$(word 3,$(subst :, ,$(v))),$(word 4,$(subst :, ,$(v))),$(word 5,$(subst :, ,$(v))),$(word 6,$(subst :, ,$(v))),$(word 7,$(subst :, ,$(v))))))
-
-$(OUT)/bios/bootrec.bin: $(PAYLOADS)/bios/bootrec.asm
-	mkdir -p $(@D)
-	nasm -f bin -Wall -w-reloc -Werror $< -o $@
-
-$(OUT)/bios/a20off.bin: $(PAYLOADS)/bios/a20off.asm
-	mkdir -p $(@D)
-	nasm -f bin -Wall -w-reloc -Werror $< -o $@
-
-$(OUT)/bios/a20off-noint15.bin: $(PAYLOADS)/bios/a20off.asm
-	mkdir -p $(@D)
-	nasm -f bin -Wall -w-reloc -Werror -DBREAK_INT15 $< -o $@
+$(foreach v,$(X86_BZIMAGE_VARIANTS),$(call x86_bzimage,$(word 1,$(subst :, ,$(v))),$(word 2,$(subst :, ,$(v))),$(word 3,$(subst :, ,$(v))),$(word 4,$(subst :, ,$(v))),$(word 5,$(subst :, ,$(v))),$(word 6,$(subst :, ,$(v))),$(word 7,$(subst :, ,$(v)))))
+$(X86_BZIMAGES): $(OUT)/linux/x86/pm.bin
 
 .PHONY: linux-stubs
-linux-stubs: $(LINUX_STUBS) $(if $(X86_PORTS),$(X86_BZIMAGES))
+linux-stubs: $(if $(X86_PORTS),$(X86_BZIMAGES)) \
+    $(foreach f,$(LINUX_FLAVOURS),$(OUT)/linux/$(word 1,$(subst :, ,$(f)))/$(word 2,$(subst :, ,$(f)))/Image)
+
+# Image, source, macros.
+override BIOS_IMAGES := \
+    bootrec:bootrec: \
+    a20off:a20off: \
+    a20off-noint15:a20off:BREAK_INT15 \
+    quirk-badedid:quirks:BAD_EDID \
+    quirk-baseedid:quirks:BASE_EDID \
+    quirk-busydate:quirks:CLOCK_BUSY=1,CLOCK_BUSY_CALLS=2 \
+    quirk-busytime:quirks:CLOCK_BUSY=2,CLOCK_BUSY_CALLS=2 \
+    quirk-busydateagain:quirks:CLOCK_BUSY=3,CLOCK_BUSY_CALLS=2 \
+    quirk-noclock:quirks:CLOCK_BUSY=1,CLOCK_BUSY_CALLS=0xffff \
+    quirk-e820:quirks:E820_MAP \
+    quirk-rom:quirks:FREE_KIB=0x250 \
+    quirk-nofree:quirks:FREE_KIB=0 \
+    quirk-lowered:quirks:LOWERED \
+    quirk-badreads:quirks:GOOD_READS=63 \
+    quirk-badcd:quirks:GOOD_READS=0,FROM_CD,MAX_SECTORS=8 \
+    quirk-cx48:quirks:CLEAR_CX=0x48 \
+    quirk-cx42:quirks:CLEAR_CX=0x42 \
+    quirk-halves:quirks:LOWER_HALVES \
+    quirk-halvescd:quirks:LOWER_HALVES,FROM_CD \
+    quirk-keyboardoff:quirks:KEYBOARD_OFF \
+    quirk-plaincd:quirks:PLAIN_CD,FROM_CD \
+    quirk-plaincdhdd:quirks:PLAIN_CD \
+    quirk-nosize:quirks:MEDIUM_SIZE=0 \
+    quirk-largesize:quirks:MEDIUM_SIZE=1000 \
+    quirk-novbe1024:quirks:NO_1024 \
+    quirk-oddpitch:quirks:ODD_PITCH \
+    quirk-noserial:quirks:NO_SERIAL \
+    pxequirk-halves:pxequirks:LOWER_HALVES \
+    pxequirk-lowered:pxequirks:LOWERED \
+    pxequirk-noreply:pxequirks:NO_REPLY
+
+$(foreach i,$(BIOS_IMAGES),$(eval $(call nasm_image,bios/$(word 1,$(subst :, ,$(i))).bin,bios/$(word 2,$(subst :, ,$(i))).asm,$(addprefix -D,$(subst $(COMMA), ,$(word 3,$(subst :, ,$(i))))))))
 
 .PHONY: bios-payloads
-bios-payloads: $(OUT)/bios/bootrec.bin $(OUT)/bios/a20off.bin $(OUT)/bios/a20off-noint15.bin
+bios-payloads: $(foreach i,$(BIOS_IMAGES),$(OUT)/bios/$(firstword $(subst :, ,$(i))).bin)
 
 # The Multiboot 1 check kernel, in the header flavours the checks need. Variant:
-# name, header flags, extra defines. The a.out kludge ones are flat binaries,
-# and one ELF64 container holds the plain 32-bit kernel too.
-override MB_CFLAGS := -std=gnu11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector \
-    -fno-stack-check -fno-lto -fno-exceptions -fno-builtin -fno-PIC -mgeneral-regs-only -nostdinc \
-    -isystem $(SRCDIR)/freestanding-c-hdrs/include $(call target,i686) -m32 -march=i686
-
+# name, header flags, extra defines. The a.out kludge ones are flat binaries.
 override MB1_VARIANTS := \
     elf:0x2: \
     video:0x6:-DMODE_TYPE=0,-DWIDTH=800,-DHEIGHT=600,-DDEPTH=32 \
@@ -348,48 +328,23 @@ override MB1_VARIANTS := \
     aout:0x10002:-DAOUT \
     aoutwhole:0x10002:-DAOUT,-DAOUT_WHOLE_FILE
 
-override define mb1_kernel
-$(OUT)/multiboot/mb1/$(1)/kernel.elf: $(PAYLOADS)/multiboot/mb1_head.asm $(PAYLOADS)/multiboot/mb1.c \
-		$(PAYLOADS)/multiboot/mbio.c $(PAYLOADS)/multiboot/mbio.h $(PAYLOADS)/multiboot/mb_idt.asm \
-		$(PAYLOADS)/multiboot/mb.ld $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	nasm -f elf32 -Wall -w-reloc -Werror -DFLAGS=$(2) $$(subst $$(COMMA), ,$(3)) \
-		$(PAYLOADS)/multiboot/mb1_head.asm -o $$(@D)/head.o
-	$$(CC) $$(MB_CFLAGS) $$(subst $$(COMMA), ,$(3)) -c $(PAYLOADS)/multiboot/mb1.c -o $$(@D)/mb1.o
-	$$(CC) $$(MB_CFLAGS) -c $(PAYLOADS)/multiboot/mbio.c -o $$(@D)/mbio.o
-	nasm -f elf32 -Wall -w-reloc -Werror $(PAYLOADS)/multiboot/mb_idt.asm -o $$(@D)/idt.o
-	$$(LD) -m elf_i386 -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T $(PAYLOADS)/multiboot/mb.ld \
-		$$(@D)/head.o $$(@D)/mb1.o $$(@D)/mbio.o $$(@D)/idt.o -o $$@
+# $(1) name, $(2) header flags, $(3) defines
+override mb1_kernel = $(eval $(call program,multiboot/mb1/$(1)/kernel.elf,multiboot/mb1/$(1),TEST_I686, \
+    $(PAYLOADS)/multiboot/mb.ld,$(addprefix $(PAYLOADS)/multiboot/,mb1_head.asm mb1.c mbio.c mb_idt.asm), \
+    -DFLAGS=$(2) $(subst $(COMMA), ,$(3)),-fno-PIC,-static))$(eval $(call flat_image,multiboot/mb1/$(1)/kernel.bin,multiboot/mb1/$(1)/kernel.elf))
 
-$(OUT)/multiboot/mb1/$(1)/kernel.bin: $(OUT)/multiboot/mb1/$(1)/kernel.elf
-	$$(OBJCOPY) -O binary $$< $$@
+$(foreach v,$(MB1_VARIANTS),$(call mb1_kernel,$(word 1,$(subst :, ,$(v))),$(word 2,$(subst :, ,$(v))),$(word 3,$(subst :, ,$(v)))))
 
-override MB_KERNELS += $(OUT)/multiboot/mb1/$(1)/kernel.elf $(OUT)/multiboot/mb1/$(1)/kernel.bin
-endef
-
-$(foreach v,$(MB1_VARIANTS),$(eval $(call mb1_kernel,$(word 1,$(subst :, ,$(v))),$(word 2,$(subst :, ,$(v))),$(word 3,$(subst :, ,$(v))))))
-
-$(OUT)/multiboot/mb1/elf/kernel64.elf: $(OUT)/multiboot/mb1/elf/kernel.elf
-	$(OBJCOPY) -O elf64-x86-64 $< $@
-
-$(OUT)/multiboot/mb1/probe/kernel.elf: $(PAYLOADS)/multiboot/mb1_probe.asm $(PAYLOADS)/multiboot/mb.ld \
-		$(PAYLOADS)/payloads.mk
-	mkdir -p $(@D)
-	nasm -f elf32 -Wall -w-reloc -Werror $(PAYLOADS)/multiboot/mb1_probe.asm -o $(@D)/probe.o
-	$(LD) -m elf_i386 -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T $(PAYLOADS)/multiboot/mb.ld \
-		$(@D)/probe.o -o $@
-
-override MB_KERNELS += $(OUT)/multiboot/mb1/probe/kernel.elf
+$(eval $(call program,multiboot/mb1/probe/kernel.elf,multiboot/mb1/probe,TEST_I686,$(PAYLOADS)/multiboot/mb.ld,$(PAYLOADS)/multiboot/mb1_probe.asm,,,-static))
 
 override MB1_HEADER_OFFSETS := 8160 8164 8180 8184 8192
 
-$(OUT)/multiboot/mb1/hdr%.bin: $(PAYLOADS)/multiboot/mb1_flat.asm
-	mkdir -p $(@D)
-	nasm -f bin -Wall -w-reloc -Werror -DHEADER_OFFSET=$* $< -o $@
+$(foreach o,$(MB1_HEADER_OFFSETS),$(eval $(call nasm_image,multiboot/mb1/hdr$(o).bin,multiboot/mb1_flat.asm,-DHEADER_OFFSET=$(o))))
 
 # The Multiboot 2 check kernel: position independent code, linked at 3MiB like
 # the Multiboot 1 one, which the relocatable header tag can move. Only the
-# header may hold absolute addresses. Variant: name, defines.
+# header, and the debug information, may hold absolute addresses. Variant:
+# name, defines.
 override MB2_VARIANTS := \
     elf: \
     infoopt:-DINFO_FLAGS=1 \
@@ -405,43 +360,34 @@ override MB2_VARIANTS := \
     efibs:-DEFI_BS=1 \
     efibsreq:-DEFI_BS=0
 
+# $(1) name, $(2) defines
 override define mb2_kernel
-$(OUT)/multiboot/mb2/$(1)/kernel.elf: $(PAYLOADS)/multiboot/mb2_head.asm $(PAYLOADS)/multiboot/mb2.c \
-		$(PAYLOADS)/multiboot/mbio.c $(PAYLOADS)/multiboot/mbio.h $(PAYLOADS)/multiboot/mb.ld $(PAYLOADS)/payloads.mk
-	mkdir -p $$(@D)
-	nasm -f elf32 -Wall -w-reloc -Werror $$(subst $$(COMMA), ,$(2)) $(PAYLOADS)/multiboot/mb2_head.asm -o $$(@D)/head.o
-	$$(CC) $$(MB_CFLAGS) -fPIE -c $(PAYLOADS)/multiboot/mb2.c -o $$(@D)/mb2.o
-	$$(CC) $$(MB_CFLAGS) -fPIE -fvisibility=hidden -c $(PAYLOADS)/multiboot/mbio.c -o $$(@D)/mbio.o
-	$$(LD) -m elf_i386 -nostdlib -static --emit-relocs -z max-page-size=0x1000 -z noexecstack \
-		-T $(PAYLOADS)/multiboot/mb.ld $$(@D)/head.o $$(@D)/mb2.o $$(@D)/mbio.o -o $$(@D)/relocs.elf
-	@$$(READELF) -r $$(@D)/relocs.elf | awk '/^Relocation section/ { sec = $$$$3 } \
-		/R_386_32 |R_386_GOT32/ && sec !~ /multiboot/ { bad = 1 } END { exit bad }' \
+$(call program,multiboot/mb2/$(1)/relocs.elf,multiboot/mb2/$(1),TEST_I686,$(PAYLOADS)/multiboot/mb.ld, \
+    $(addprefix $(PAYLOADS)/multiboot/,mb2_head.asm mb2.c mbio.c),$(subst $(COMMA), ,$(2)), \
+    -fPIE -fvisibility=hidden,-static --emit-relocs)
+
+$$(OUT)/multiboot/mb2/$(1)/kernel.elf: $$(OUT)/multiboot/mb2/$(1)/relocs.elf \
+    $$(call VARSFILES,OBJCOPY_FOR_TARGET)
+	@$$(READELF_FOR_TARGET) -r $$(SH_OUT)/multiboot/mb2/$(1)/relocs.elf | $$(AWK) '/^Relocation section/ { sec = $$$$3 } \
+		/R_386_32 |R_386_GOT32/ && sec !~ /multiboot|debug/ { bad = 1 } END { exit bad }' \
 		|| { echo 'the Multiboot 2 kernel holds an absolute address' >&2; exit 1; }
-	$$(OBJCOPY) --wildcard --remove-section='.rel*' $$(@D)/relocs.elf $$@
+	$$(OBJCOPY_FOR_TARGET) --wildcard --remove-section='.rel.*' $$(SH_OUT)/multiboot/mb2/$(1)/relocs.elf \
+		$$(SH_OUT)/multiboot/mb2/$(1)/kernel.elf
 
-$(OUT)/multiboot/mb2/$(1)/kernel.bin: $(OUT)/multiboot/mb2/$(1)/kernel.elf
-	$$(OBJCOPY) -O binary $$< $$@
-
-$(OUT)/multiboot/mb2/$(1)/kernel64.elf: $(OUT)/multiboot/mb2/$(1)/kernel.elf
-	$$(OBJCOPY) -O elf64-x86-64 $$< $$@
-
-override MB_KERNELS += $(OUT)/multiboot/mb2/$(1)/kernel.elf $(OUT)/multiboot/mb2/$(1)/kernel.bin \
-    $(OUT)/multiboot/mb2/$(1)/kernel64.elf
+$(call flat_image,multiboot/mb2/$(1)/kernel.bin,multiboot/mb2/$(1)/kernel.elf)
 endef
 
 $(foreach v,$(MB2_VARIANTS),$(eval $(call mb2_kernel,$(word 1,$(subst :, ,$(v))),$(word 2,$(subst :, ,$(v))))))
 
 override MB2_HEADER_OFFSETS := 32704 32712 32752 32760 32768
 
-$(OUT)/multiboot/mb2/hdr%.bin: $(PAYLOADS)/multiboot/mb2_flat.asm
-	mkdir -p $(@D)
-	nasm -f bin -Wall -w-reloc -Werror -DHEADER_OFFSET=$* $< -o $@
+$(foreach o,$(MB2_HEADER_OFFSETS),$(eval $(call nasm_image,multiboot/mb2/hdr$(o).bin,multiboot/mb2_flat.asm,-DHEADER_OFFSET=$(o))))
 
 .PHONY: multiboot-kernels
-multiboot-kernels: $(MB_KERNELS) $(OUT)/multiboot/mb1/elf/kernel64.elf \
-	$(foreach o,$(MB1_HEADER_OFFSETS),$(OUT)/multiboot/mb1/hdr$(o).bin) \
-	$(foreach o,$(MB2_HEADER_OFFSETS),$(OUT)/multiboot/mb2/hdr$(o).bin)
+multiboot-kernels: $(OUT)/multiboot/mb1/probe/kernel.elf \
+    $(foreach v,$(MB1_VARIANTS),$(addprefix $(OUT)/multiboot/mb1/$(firstword $(subst :, ,$(v)))/,kernel.elf kernel.bin)) \
+    $(foreach v,$(MB2_VARIANTS),$(addprefix $(OUT)/multiboot/mb2/$(firstword $(subst :, ,$(v)))/,kernel.elf kernel.bin)) \
+    $(foreach o,$(MB1_HEADER_OFFSETS),$(OUT)/multiboot/mb1/hdr$(o).bin) \
+    $(foreach o,$(MB2_HEADER_OFFSETS),$(OUT)/multiboot/mb2/hdr$(o).bin)
 
-.PHONY: clean
-clean:
-	rm -rf $(OUT)
+-include $(HEADER_DEPS)

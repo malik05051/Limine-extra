@@ -1,12 +1,15 @@
+import gzip
 import os
+import re
 import struct
+from hashlib import blake2b
 
 from harness.api import check
 from harness import efivars
 from harness.media import HostFile, Tree
-from harness.ports import UEFI_PORTS
+from harness.ports import ALL_PORTS, UEFI_PORTS, Drive
 from harness.report import Report, fnv1a, unescape
-from cases._common import descriptor, entry, wait_panic, wait_done_or_panic
+from cases._common import descriptor, entry, read, wait_panic, wait_done_or_panic
 
 NON_X86 = ['uefi-aarch64', 'uefi-riscv64', 'uefi-loongarch64']
 STUB_ARCH = {'uefi-aarch64': 'aarch64', 'uefi-riscv64': 'riscv64', 'uefi-loongarch64': 'loongarch64'}
@@ -77,8 +80,8 @@ def check_common(t, r, cmdline, modules):
             start = int(r['chosen.linux,initrd-start'], 16)
             end = int(r['chosen.linux,initrd-end'], 16)
             t.expect_eq(end - start, len(image), 'initrd size in /chosen')
-            t.expect_eq(r['initrd.hash'], '0x' + fnv1a(image).lstrip('0'), 'initrd contents')
             t.expect_eq(int(r['initrd_table.base'], 16), start, 'initrd table base')
+        t.expect_eq(r['initrd.hash'], '0x' + fnv1a(image).lstrip('0'), 'initrd contents')
         t.expect_eq(int(r['initrd_table.size'], 16), len(image), 'initrd table size')
         t.check(int(r['initrd_table.base'], 16) % 4096 == 0, 'initrd page aligned')
     else:
@@ -94,12 +97,12 @@ def check_common(t, r, cmdline, modules):
 
 
 @check(ports=NON_X86, tags=['linux'])
-def linux_handoff(t):
+def linux_handoff(t, **machine):
     """The handoff Linux Documentation/arch/{arm64,loongarch}/booting.rst and
     riscv/boot.rst ask for, and the tables passed with it."""
     modules = [('/initrd1.img', b'initrd one\n' * 37 + b'x'), ('/initrd2.img', b'second initrd' * 50)]
     cmdline = 'console=ttyS0 root=/dev/vda1 rw quiet'
-    m = boot_linux(t, cmdline, modules)
+    m = boot_linux(t, cmdline, modules, **machine)
     r = stub_report(t, m)
     arch = t.port.arch
     base = int(r['image_base'], 16)
@@ -122,6 +125,7 @@ def linux_handoff(t):
         t.expect_eq((r['dmw0'], r['dmw1'], r['dmw2'], r['dmw3']),
                     ('0x8000000000000001', '0x9000000000000011', '0xa000000000000021', '0x0'),
                     'DMW0-2 at 0x8, 0x9 and 0xa: uncached, cached, weakly-ordered uncached; DMW3 off')
+        t.expect_eq(base >> 60, 9, 'entered by the cached window, and so without page tables')
         t.expect_eq(base % (2 << 20), 0, 'image 2MiB aligned')
     check_common(t, r, cmdline, modules)
 
@@ -131,6 +135,23 @@ def linux_no_modules(t):
     m = boot_linux(t, 'root=/dev/nothing')
     r = stub_report(t, m)
     check_common(t, r, 'root=/dev/nothing', [])
+
+
+@check(ports=NON_X86, tags=['linux', 'dtb'])
+def linux_long_cmdline(t):
+    """A long command line reaches the kernel whole, in a tree of dtb_path
+    too, with all else that /chosen gets; one left out is empty."""
+    from cases.dtb import tree
+    long = ' '.join(f'option{i}=value' for i in range(700))
+    modules = [('/initrd.img', b'initrd contents')]
+    for cmdline, extra in ((None, ''), (long, ''), (long, 'dtb_path: boot():/boot/test.dtb')):
+        m = boot_linux(t, cmdline, modules, extra=extra, files={'/boot/test.dtb': tree(t, 'linux tree')})
+        r = stub_report(t, m)
+        check_common(t, r, cmdline or '', modules)
+        if extra:
+            t.expect_eq(r['dtb.marker'], 'linux tree', 'the tree dtb_path names')
+            t.expect_eq(unescape(r['chosen.bootargs']), cmdline, '/chosen/bootargs of that tree')
+        m.stop()
 
 
 @check(ports=['uefi-aarch64'], tags=['linux'])
@@ -266,6 +287,39 @@ def patched_bzimage(t, patches, variant='default'):
     return bytes(data)
 
 
+def versioned_bzimage(t, version, variant='default'):
+    """A bzImage of the version given, or without any for None."""
+    data = read(bzimage(t, variant).path)
+    if version is None:
+        return with_bytes(data, 0x20e, b'\0\0')
+    return with_bytes(data, 0x200 + struct.unpack_from('<H', data, 0x20e)[0], version.encode() + b'\0')
+
+
+# What a kernel that takes the table of unaccepted memory has of its GUID in
+# the uncompressed part of its image
+UNACCEPTED_GUID = bytes.fromhex('3cded1d55c10f944')
+
+
+def with_bytes(data, offset, new):
+    return data[:offset] + new + data[offset + len(new):]
+
+
+def guid_bzimage(t, place, data):
+    """A bzImage with that GUID there or in its compressed part, or whose
+    header does not say which part is compressed, or says that it reaches past
+    the file's end."""
+    offset, length = struct.unpack_from('<2I', data, 0x248)
+    payload = 512 * (data[0x1f1] + 1) + offset
+    where = {'in-payload': payload + 21, 'behind-payload': payload + length}.get(place, 0x3a5)
+    t.require(data[where:where + 8] == bytes(8), f'nothing is in the way at {where:#x}')
+    data = with_bytes(data, where, UNACCEPTED_GUID)
+    if place == 'without-payload':
+        return with_bytes(data, 0x24c, struct.pack('<I', 0))
+    if place == 'payload-outside':
+        return with_bytes(data, 0x24c, struct.pack('<I', len(data) - payload + 1))
+    return data
+
+
 def boot_bzimage(t, variant='default', cmdline='console=ttyS0 root=/dev/sda1', modules=(), extra='',
                  files=None, **machine):
     tree = Tree()
@@ -362,6 +416,16 @@ def check_zero_page(t, r, cmdline, modules):
     t.expect_eq(hexint(r, 'si.flags'), 1, '[intent] VIDEO_FLAGS_NOCURSOR')
 
 
+def check_page_tables(t, r, levels=4):
+    """A kernel finds all memory mapped at its own address, as writable,
+    executable, and write-back, at its 64-bit entry point, by as many levels as
+    before, whatever the firmware's page tables map."""
+    t.expect_eq(hexint(r, 'tables.levels'), levels, 'levels of page tables')
+    t.expect_eq((r.multi.get('tables.wrong', []), r['tables.ok']), ([], '0x1'),
+                'the first page that is not mapped as it has to be')
+    t.expect_eq(r.multi.get('low_code.ran_at', []), [r['low_code.page']], 'code run from memory below 1MiB')
+
+
 def check_relocated(t, r):
     """[spec] A relocatable kernel goes somewhere kernel_alignment allows;
     where pref_address is free, there. [intent] Never below pref_address."""
@@ -411,6 +475,58 @@ def linux_x86_64bit_entry(t):
     for what in ('kernel', 'zero_page', 'cmdline'):
         t.expect_eq(hexint(r, f'idmap.{what}'), 0xffffffffffffffff, f'[spec] {what} identity mapped')
     check_zero_page(t, r, 'x', [('/initrd.img', b'hi there')])
+    check_page_tables(t, r)
+
+
+@check(ports=['uefi-x86-64'], tags=['linux', 'memory'])
+def linux_x86_above_taken_memory(t):
+    """A relocatable kernel whose pref_address is taken goes to the next free
+    memory above it [spec], also where that is above 4GiB."""
+    from cases.chainload import probe_then_limine
+    config = 'timeout: 0\n' + entry('Linux', protocol='linux', path='boot():/bzImage')
+    m = probe_then_limine(t, f'memattr:f:0:{1 << 32:x}', config, {'/bzImage': bzimage(t, 'above4g')}, memory='6G')
+    r = x86_report(t, m)
+    t.require(f'K memattr={1 << 32:x} 40000' in m.stream('debugcon').text(), 'the EFI probe holds the pages')
+    alignment = hexint(r, 'bp.kernel_alignment')
+    t.expect_eq(hexint(r, 'load_address'), (1 << 32) + alignment, 'the address that it was loaded at')
+    t.check('K mode=64' in r.raw, 'entered through the 64-bit entry point')
+
+
+@check(ports=['uefi-x86-64'], tags=['linux', 'memory'])
+def linux_x86_unaccepted_memory_reserved(t):
+    """Memory that the firmware leaves unaccepted (UEFI 2.11 section 7.2), on a
+    machine that has no way to accept it, is reserved in the E820 map, and no
+    table tells the kernel of it. The kernel is above 4GiB to be entered in
+    64-bit mode, as it does not look for tables in 32-bit mode."""
+    from cases.chainload import probe_then_limine
+    base = 5 << 30
+    config = 'timeout: 0\n' + entry('Linux', protocol='linux', path='boot():/bzImage')
+    kernel = guid_bzimage(t, 'before-payload', read(bzimage(t, 'above4g').path))
+    m = probe_then_limine(t, f'memattr:f:f:{base:x}', config, {'/bzImage': kernel}, memory='6G')
+    r = x86_report(t, m)
+    t.require(f'K memattr={base:x} 40000' in m.stream('debugcon').text(), 'the EFI probe holds the pages')
+    entries = [[int(v, 16) for v in e.split()] for e in r.multi['e820']]
+    t.expect_eq([kind for start, size, kind in entries if start <= base < start + size], [2],
+                'the type of the memory in the E820 map')
+    t.require('efi.table' in r.multi, 'the kernel tells of the tables')
+    t.expect_eq(r.multi.get('unaccepted.table', []), [], 'the table of unaccepted memory')
+
+
+@check(ports=['uefi-x86-64'], tags=['linux'])
+def linux_x86_no_cmdline_from_above_4gib(t):
+    """With Limine itself loaded above 4GiB, here by the EFI probe's holding
+    all memory below it, an entry without a cmdline still gives the kernel an
+    empty command line, at an address its 32-bit cmd_line_ptr holds [spec]."""
+    from cases.chainload import probe_then_limine
+    # The memory above 4GiB, cut to 32 bits, is memory too.
+    m = probe_then_limine(t, 'nolow', 'timeout: 0\n' + entry('Linux', protocol='linux', path='boot():/bzImage'),
+                          {'/bzImage': bzimage(t)}, memory='3584M')
+    r = x86_report(t, m)
+    text = m.stream('debugcon').text()
+    base = re.search(r'K chain\.image_base=([0-9a-f]+)', text)
+    t.require(base is not None and int(base.group(1), 16) >= 1 << 32, 'Limine loaded above 4GiB')
+    t.require('K chain.cut_marked=1' in text, 'memory where the address cut to 32 bits leads')
+    t.expect_eq(unescape(r['cmdline']), '', '[spec] an empty command line')
 
 
 @check(ports=X86, tags=['linux'])
@@ -451,6 +567,115 @@ def linux_x86_initrd_addr_max(t):
     m = boot_bzimage(t, 'lowinitrd', modules=[('/i', b'q' * 300000)])
     r = x86_report(t, m)
     t.check(hexint(r, 'bp.ramdisk_image') + 300000 - 1 <= 0x07ffffff, f'ramdisk at {r["bp.ramdisk_image"]}')
+
+
+@check(ports=['uefi-x86-64'], tags=['linux'])
+def linux_x86_initrd_above_addr_max(t):
+    """With no room for the initrd under initrd_addr_max, a kernel that can be
+    loaded above 4GiB, which can have it anywhere, still gets it, through the
+    64-bit entry point [intent]."""
+    kernel = patched_bzimage(t, {0x22c: struct.pack('<I', 0x1ffffff), 0x258: struct.pack('<Q', PREF_ADDRESS)},
+                             'above4g')
+    data = bytes(range(251)) * (24 * 1024 * 1024 // 251)
+    m = boot_modules(t, {'/i': data, '/j': b'the second'}, ['boot():/i', 'boot():/j'], kernel)
+    r = x86_report(t, m)
+    t.check('K mode=64' in r.raw, 'entered through the 64-bit entry point')
+    image = initrd_image([('/i', data), ('/j', b'the second')])
+    t.expect_eq(hexint(r, 'bp.ramdisk_size'), len(image), 'ramdisk size')
+    t.expect_eq(hexint(r, 'ramdisk.hash'), int(fnv1a(image), 16), 'ramdisk contents')
+
+
+def boot_modules(t, files, uris, kernel=None, globals_='', size_mb=64, **machine):
+    """Boot the port's stub kernel, or the one given, with modules of these
+    URIs."""
+    tree = Tree({'/Image': kernel or (bzimage(t) if t.port.is_x86 else stub(t)), **files})
+    config = 'timeout: 0\n' + globals_ + entry('Linux', protocol='linux', path='boot():/Image', cmdline='x',
+                                               modules=[(uri, None) for uri in uris])
+    return t.boot(t.boot_disk(t.limine_files(config, tree), size_mb=size_mb), **machine)
+
+
+def initrd_report(t, m):
+    """The size and the hash of the initrd that a stub kernel got."""
+    if t.port.is_x86:
+        r = x86_report(t, m)
+        return hexint(r, 'bp.ramdisk_size'), hexint(r, 'ramdisk.hash')
+    r = stub_report(t, m)
+    return hexint(r, 'initrd_table.size'), hexint(r, 'initrd.hash')
+
+
+def fnv1a_zero_filled(chunks):
+    """fnv1a() of each (data, zeros), the bytes data and then so many zero
+    ones, in a row."""
+    h = 0xcbf29ce484222325
+    for data, zeros in chunks:
+        for byte in data:
+            h = (h ^ byte) * 0x100000001b3 % (1 << 64)
+        h = h * pow(0x100000001b3, zeros, 1 << 64) % (1 << 64)
+    return h
+
+
+@check(ports=['bios', 'uefi-x86-64', 'uefi-aarch64'], tags=['linux', 'memory'])
+def linux_modules_over_half_of_memory(t):
+    """Modules that memory has no room for twice, one or several, reach the
+    kernel, their hashes checked [intent]."""
+    # UEFI firmware leaves less memory in one piece.
+    memory, total = (512, 270 << 20) if t.port.is_uefi else (128, 70 << 20)
+    for sizes in ([total], [total // 3 + 1, total // 2 + 3, total // 6]):
+        files = {f'/{i}': str(i).encode().ljust(size, b'\0') for i, size in enumerate(sizes)}
+        m = boot_modules(t, files, [f'boot():{path}#{blake2b(data).hexdigest()}' for path, data in files.items()],
+                         size_mb=(total >> 20) + 60, memory=f'{memory}M')
+        what, msg = wait_done_or_panic(t, m, t.kernel_channel)
+        t.require(what == 'done', f'{len(sizes)}: panicked: {msg}')
+        padded = [size + -size % 4 for size in sizes]
+        t.expect_eq(initrd_report(t, m), (sum(padded), fnv1a_zero_filled(
+            (str(i).encode(), size - 1) for i, size in enumerate(padded))), f'{len(sizes)}: the initrd')
+        m.stop()
+
+
+@check(ports=ALL_PORTS, tags=['linux'])
+def linux_module_hashes(t):
+    """The hash of every module is checked, a compressed one's against what is
+    on the disk, and a mismatch panics, or asks with hash_mismatch_panic: no,
+    where Y boots with the module as it is."""
+    contents = [b'the first', b'', b'the third\n' * 5000, b'the fourth']
+    packed = gzip.compress(contents[2], mtime=0)
+    files = {'/a': contents[0], '/empty': b'', '/c.gz': packed, '/d': contents[3]}
+    good = [f'{"$" if path == "/c.gz" else ""}boot():{path}#{blake2b(data).hexdigest()}'
+            for path, data in files.items()]
+    image = initrd_image([(None, data) for data in contents])
+    expected = len(image), int(fnv1a(image), 16)
+    m = boot_modules(t, files, good)
+    t.expect_eq(initrd_report(t, m), expected, 'the hashes right: the initrd')
+    m.stop()
+
+    wrong = good[:3] + [f'boot():/d#{blake2b(b"other").hexdigest()}']
+    message = 'Blake2b hash for URI `boot():/d` does not match!'
+    m = boot_modules(t, files, wrong)
+    t.expect_eq(wait_panic(t, m)[0], message, 'one wrong')
+    m.stop()
+    m = boot_modules(t, files, wrong, globals_='hash_mismatch_panic: no\n')
+    t.wait_text(m, 'Press Y to continue')
+    m.press('y')
+    t.expect_eq(initrd_report(t, m), expected, 'one wrong, and Y pressed: the initrd')
+
+
+@check(ports=['bios'], tags=['linux', 'hostile'])
+def linux_module_of_4gib(t):
+    """A module too large for the address space, here one byte short of 4GiB as
+    its directory record has it, is refused [intent]."""
+    size = 54321
+    tree = Tree({'/bzImage': bzimage(t), '/i': b'i' * size})
+    t.limine_files('timeout: 0\n' + entry('Linux', protocol='linux', path='boot():/bzImage',
+                                          modules=[('boot():/i', None)]), tree)
+    path = t.iso(tree, hybrid=False).path
+    with open(path, 'rb') as f:
+        data = f.read()
+    record = struct.pack('<I', size) + struct.pack('>I', size)
+    t.require(record in data, 'the size of the module in the image')
+    with open(path, 'wb') as f:
+        f.write(data.replace(record, b'\xff' * 8))
+    m = t.boot(drives=[Drive(path, media='cdrom')])
+    t.expect_eq(wait_panic(t, m)[0], 'linux: Total module size exceeds available address space', 'refused')
 
 
 @check(ports=['bios'], tags=['linux'])

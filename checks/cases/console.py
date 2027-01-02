@@ -101,6 +101,15 @@ def console_graphics_no(t):
     t.expect_eq(booted_cmdline(t, m), 'inner one', 'booted from the text mode menu')
 
 
+@check(ports=['bios'], tags=['console'])
+def console_graphics_no_keyboard_layout(t):
+    """graphics: no holds with keyboard_layout set too."""
+    m = boot_menu(t, tree_menu('timeout: no\ngraphics: no\nkeyboard_layout: dvorak\n'))
+    t.wait_text(m, 'ARROWS')
+    img = m.screendump()
+    t.expect_eq((img.width, img.height), (720, 400), 'the adapter shows 80x25 text')
+
+
 def limine_shown(t, m):
     """Whether any of Limine's interface is on screen, in its own terminal
     or, on UEFI, through the firmware's console."""
@@ -210,7 +219,7 @@ def console_serial_baudrate(t):
     firmware = uart_divisor(m)
     m.stop()
     for value, divisor in ((None, 1), ('9600', 12), ('50', 2304), ('300', 384), ('110', 1), ('56000', 1),
-                           ('230400', 1), ('25', 1), ('fast', 1)):
+                           ('230400', 1), ('25', 1), ('fast', 1), ('9600.5', 1)):
         option = '' if value is None else f'serial_baudrate: {value}\n'
         m = boot_menu(t, tree_menu('timeout: no\nserial: yes\n' + option))
         t.wait_serial_text(m, 'ARROWS')

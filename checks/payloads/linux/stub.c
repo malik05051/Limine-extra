@@ -3,18 +3,27 @@
 // EFI configuration tables) on the UART, then halts. Built to run anywhere
 // with the MMU off, so nothing here may need relocating.
 
+#include <stdalign.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#if defined(__aarch64__)
+#   include <realm.h>
+#endif
 
 // In .data: the entry stores here before .bss is cleared.
 __attribute__((section(".data"))) uint64_t stub_regs[16];
 
-extern char __bss_start[], __bss_end[];
+// Hidden, these are not read from the GOT, which nothing relocates.
+__attribute__((visibility("hidden"))) extern char __bss_start[], __bss_end[];
+
+#if defined(__aarch64__)
+static uintptr_t uart_base = 0x09000000;
+#endif
 
 static void putc_(char c) {
 #if defined(__aarch64__)
-    volatile uint32_t *uart = (volatile uint32_t *)0x09000000;
+    volatile uint32_t *uart = (volatile uint32_t *)uart_base;
     while (uart[0x18 / 4] & (1 << 5)) {
     }
     uart[0] = (uint8_t)c;
@@ -254,6 +263,11 @@ static void dump_efi(uint64_t systab) {
             uint64_t base = *(const uint64_t *)t, size = *(const uint64_t *)(t + 8);
             fact_hex("initrd_table.base", base);
             fact_hex("initrd_table.size", size);
+            // Kernels for LoongArch get no device tree to find it in.
+            if (initrd_end == 0) {
+                initrd_start = base;
+                initrd_end = base + size;
+            }
         } else if (guid_is(g, 0x800f683f, 0xd08b, 0x423a, 0xa2, 0x93)) {
             fact_hex("boot_memmap.map_size", *(const uint64_t *)t);
             fact_hex("boot_memmap.desc_size", *(const uint64_t *)(t + 8));
@@ -301,6 +315,10 @@ void stub_main(void) {
     for (char *p = __bss_start; p < __bss_end; p++) {
         *(volatile char *)p = 0;
     }
+#if defined(__aarch64__)
+    static alignas(4096) uint64_t page[512];
+    uart_base |= realm_shared_bit(page, (uintptr_t)page);
+#endif
     puts_("\nB LINUX-STUB\n");
 #if defined(__aarch64__)
     puts_("K arch=aarch64\n");
@@ -332,16 +350,13 @@ void stub_main(void) {
     fact_hex("dmw2", stub_regs[7]);
     fact_hex("dmw3", stub_regs[8]);
     puts_("K cmdline=");
-    escaped((const char *)(uintptr_t)stub_regs[1], 4096);
+    escaped((const char *)(uintptr_t)stub_regs[1], 0x10000);
     putc_('\n');
     uint64_t dtb = 0;
 #endif
     fact_hex("image_base", stub_regs[9]);
     if (dtb != 0) {
         dump_dtb((const uint8_t *)(uintptr_t)dtb);
-        if (initrd_end > initrd_start) {
-            fact_hex("initrd.hash", fnv1a((const uint8_t *)(uintptr_t)initrd_start, initrd_end - initrd_start));
-        }
     }
 #if defined(__loongarch64)
     uint64_t systab = stub_regs[2];
@@ -373,6 +388,10 @@ void stub_main(void) {
 #endif
     if (systab != 0) {
         dump_efi(systab);
+    }
+    if (initrd_end > initrd_start) {
+        const uint8_t *initrd = (const uint8_t *)(uintptr_t)initrd_start;
+        fact_hex("initrd.hash", fnv1a(initrd, initrd_end - initrd_start));
     }
 #if defined(__loongarch64)
     if (efi_dtb != NULL) {

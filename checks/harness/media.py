@@ -1,10 +1,9 @@
 import os
 import struct
 import subprocess
-import uuid
 
 from harness import ptable
-from harness.env import which
+from harness.env import optional, which
 
 MiB = 1024 * 1024
 
@@ -40,6 +39,13 @@ def _run(argv, **kwargs):
     return res.stdout
 
 
+def mtools(command, image, offset, *args):
+    """Run an mtools command on the FAT volume at offset in image, from its
+    directory, as a backslash or @@ in a path is special to mtools."""
+    return _run([which(command), '-i', f'{os.path.basename(image)}@@{offset}', *args],
+                cwd=os.path.dirname(image), env=_MTOOLS_ENV)
+
+
 def _fat_type(path):
     """The FAT type of the volume path starts with, by its cluster count
     (Microsoft FAT Specification of 30 August 2005, 3.5)."""
@@ -69,10 +75,6 @@ class HostFile:
 
     def __repr__(self):
         return f'HostFile({self.path!r})'
-
-
-def file_bytes(value):
-    return _content(value)
 
 
 class Tree:
@@ -119,7 +121,9 @@ class Fat:
     """A FAT filesystem to be written into an image at some offset."""
 
     def __init__(self, fat=32, label=None, volid=None, files=None, sector_size=512,
-                 cluster_sectors=None, fats=None):
+                 cluster_sectors=None, fats=None, few_clusters=False):
+        """few_clusters: lay the volume out as the type asked for, whatever
+        type its cluster count stands for."""
         self.fat = fat
         self.label = label
         self.volid = volid
@@ -127,6 +131,7 @@ class Fat:
         self.sector_size = sector_size
         self.cluster_sectors = cluster_sectors
         self.fats = fats
+        self.few_clusters = few_clusters
 
     def add(self, path, value):
         self.tree.add(path, value)
@@ -153,21 +158,26 @@ class Fat:
             fit = argv if cluster is None else argv + ['-c', str(cluster)]
             with open(probe, 'wb') as f:
                 f.truncate(size)
-            _run([which('mformat'), '-i', probe, *fit, '::'], env=_MTOOLS_ENV)
-            if _fat_type(probe) == self.fat:
+            # Older releases of mtools refuse some cluster sizes for FAT32.
+            try:
+                mtools('mformat', probe, 0, *fit, '::')
+            except RuntimeError as e:
+                why = e
+                continue
+            if self.few_clusters or _fat_type(probe) == self.fat:
                 break
+            why = None
         else:
-            raise ValueError(f'no FAT{self.fat} volume fits {size} bytes')
+            raise ValueError(f'mformat cannot make a FAT{self.fat} volume of {size} bytes') from why
         os.unlink(probe)
-        spec = f'{image}@@{offset}'
-        _run([which('mformat'), '-i', spec, *fit, '::'], env=_MTOOLS_ENV)
+        mtools('mformat', image, offset, *fit, '::')
         for d in self.tree.all_dirs():
-            _run([which('mmd'), '-i', spec, '-D', 's', '::' + d], env=_MTOOLS_ENV)
+            mtools('mmd', image, offset, '-D', 's', '::' + d)
         for path, value in self.tree.files.items():
             src = os.path.join(workdir, 'fatsrc.bin')
             with open(src, 'wb') as f:
                 f.write(_content(value))
-            _run([which('mcopy'), '-i', spec, '-D', 'o', '-m', src, '::' + path], env=_MTOOLS_ENV)
+            mtools('mcopy', image, offset, '-D', 'o', '-m', src, '::' + path)
             os.unlink(src)
 
 
@@ -275,10 +285,6 @@ class Disk:
         return path
 
 
-def random_guid():
-    return str(uuid.uuid4()).upper()
-
-
 class Iso:
     """An ISO9660 image made with xorriso, optionally bootable on BIOS and/or
     UEFI."""
@@ -305,7 +311,7 @@ class Iso:
             subprocess.run(['rm', '-rf', root], check=True)
         os.makedirs(root)
         self.tree.materialise(root)
-        argv = [which('xorriso'), '-as', 'mkisofs', '-V', self.volid]
+        argv = [optional('xorriso'), '-as', 'mkisofs', '-V', self.volid]
         # xorriso writes Rock Ridge unless told not to.
         argv += ['-R', '-r'] if self.rock_ridge else ['--norock']
         if self.joliet:

@@ -23,7 +23,8 @@
 
 void tpm_init(void);
 
-// True if a TCG2 protocol with a TPM present is available.
+// True if a TCG2 protocol with a TPM present, or else a CC measurement
+// protocol, is available.
 bool tpm_present(void);
 
 // The firmware only reports which PCR banks are active from version 1.1 of
@@ -52,11 +53,16 @@ void tpm_measure_tagged(uint32_t pcr, uint32_t event_id,
 void tpm_measure_path(uint32_t pcr, uint32_t event_type,
                       const char *desc_prefix, const char *path);
 
-// Capture the firmware TCG2 event log into bootloader-reclaimable memory
-// and expose the raw event stream. `format` receives the TCG event log
-// format identifier (1 = TCG 1.2, 2 = TCG 2.0 crypto-agile). Returns false
-// if no TPM is present or capture failed.
+// Capture the event log of the TPM or CC platform into bootloader-reclaimable
+// memory and expose the raw event stream. A CC platform's events hold the
+// indices of its measurement registers rather than PCRs. `format` receives the
+// TCG event log format identifier (1 = TCG 1.2, 2 = TCG 2.0 crypto-agile).
+// Returns false if there is neither or capture failed.
 bool tpm_get_event_log(uint32_t *format, void **address, size_t *size);
+
+// Whether the firmware had no room for all events in the log that
+// tpm_get_event_log() gave.
+bool tpm_event_log_is_truncated(void);
 
 // Append to the captured crypto-agile log the events the final events table
 // has gained since, those ExitBootServices() logs among them, and return the
@@ -68,13 +74,12 @@ size_t tpm_append_final_events(void);
 // return false.
 void tpm_release_event_log(void);
 
-// Size in bytes of the events the firmware's final events table already held
-// when the event log was captured, which the captured log holds as well. 0 if
-// that is unknown, or if no log has been captured.
+// Size in bytes of all events in the final events table when the event log was
+// captured, in the log or not, so it can exceed the log's size. 0 if unknown.
 size_t tpm_get_final_events_preboot_size(void);
 
-// Locate the firmware's final-events table (EFI_TCG2_FINAL_EVENTS_TABLE_GUID).
-// Returns NULL if no TPM is present or the table isn't.
+// Locate the final events table of the protocol measured through, both kinds
+// having the same layout. Returns NULL if there is no such protocol or table.
 void *tpm_get_final_events_table(void);
 
 #endif

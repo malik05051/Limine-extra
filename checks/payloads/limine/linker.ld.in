@@ -21,8 +21,12 @@ SECTIONS
     .text : {
         *(.text .text.*)
         *(.plt .iplt)
+        /* gold makes a symbol defined outside of a section absolute. */
         text_end = .;
     } :text
+
+    /* gold does not put its PLT into .text, nor .rela.plt into .rela.dyn. */
+    .plt : { *(.plt) } :text
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
@@ -38,8 +42,8 @@ SECTIONS
     .gnu.hash : { *(.gnu.hash) } :rodata
     .hash : { *(.hash) } :rodata
     .rela.dyn : { *(.rela.*) } :rodata
+    .rela.plt : { *(.rela.plt) } :rodata
     .relr.dyn : { *(.relr.dyn) } :rodata
-
     rodata_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
@@ -65,8 +69,13 @@ SECTIONS
     } :data :dynamic
 #endif
 
+    /* gold expects .got.plt right after .got. */
     .got : {
-        *(.got .got.*)
+        *(.got)
+    } :data
+
+    .got.plt : {
+        *(.got.plt)
     } :data
 
     .bss : {
@@ -75,8 +84,6 @@ SECTIONS
         *(COMMON)
         data_end = .;
     } :data
-
-    executable_end = .;
 
     /* For the shared object variant: an absolute symbol, which relocation
        must leave alone. */

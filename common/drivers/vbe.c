@@ -117,6 +117,9 @@ static bool get_vbe_mode_info(struct vbe_mode_info_struct *buf,
                               uint16_t mode) {
     struct rm_regs r = {0};
 
+    // Not every BIOS writes the fields it has nothing to say in.
+    memset(buf, 0, sizeof(struct vbe_mode_info_struct));
+
     r.eax = 0x4f01;
     r.ecx = (uint32_t)mode;
     r.edi = (uint32_t)buf;
@@ -176,15 +179,19 @@ struct fb_info *vbe_get_mode_list(size_t *count) {
         if ((vbe_mode_info.mode_attributes & VBE_MODE_ATTRS_REQUIRED) != VBE_MODE_ATTRS_REQUIRED) {
             continue;
         }
+        // The attributes can be wrong about having a linear framebuffer.
+        if (vbe_mode_info.framebuffer_addr == 0) {
+            continue;
+        }
 
         uint16_t pitch = (vbe_info.version_maj < 3)
                        ? vbe_mode_info.bytes_per_scanline
                        : vbe_mode_info.lin_bytes_per_scanline;
         uint16_t bytes_per_pixel = vbe_mode_info.bpp / 8;
         if (bytes_per_pixel == 0
-         || pitch % bytes_per_pixel != 0
-         || pitch < (uint32_t)vbe_mode_info.res_x * bytes_per_pixel)
+         || pitch < (uint32_t)vbe_mode_info.res_x * bytes_per_pixel) {
             continue;
+        }
 
         ret[j].memory_model = vbe_mode_info.memory_model;
 
@@ -282,6 +289,10 @@ retry:
             if ((vbe_mode_info.mode_attributes & VBE_MODE_ATTRS_REQUIRED) != VBE_MODE_ATTRS_REQUIRED) {
                 continue;
             }
+            // The attributes can be wrong about having a linear framebuffer.
+            if (vbe_mode_info.framebuffer_addr == 0) {
+                continue;
+            }
             printv("vbe: Found matching mode %x, attempting to set...\n", vid_modes[i]);
             if (vid_modes[i] == current_video_mode) {
                 printv("vbe: Mode was already set, perfect!\n");
@@ -318,7 +329,6 @@ retry:
 
             uint16_t bytes_per_pixel = ret->framebuffer_bpp / 8;
             if (bytes_per_pixel == 0
-             || ret->framebuffer_pitch % bytes_per_pixel != 0
              || ret->framebuffer_pitch < (uint32_t)ret->framebuffer_width * bytes_per_pixel) {
                 printv("vbe: Mode %x has invalid pitch %u (width=%u, bpp=%u), skipping.\n",
                        vid_modes[i], (uint32_t)ret->framebuffer_pitch,
@@ -334,12 +344,14 @@ fallback:
     if (current_fallback == 0) {
         current_fallback++;
 
-        struct edid_info_struct *edid_info = get_edid_info();
+        size_t edid_size;
+        struct edid_info_struct *edid_info = edid_get(&edid_size);
         if (edid_info != NULL) {
             int edid_width   = (int)edid_info->det_timing_desc1[2];
                 edid_width  += ((int)edid_info->det_timing_desc1[4] & 0xf0) << 4;
             int edid_height  = (int)edid_info->det_timing_desc1[5];
                 edid_height += ((int)edid_info->det_timing_desc1[7] & 0xf0) << 4;
+            pmm_free(edid_info, edid_size);
             if (edid_width && edid_height) {
                 target_width  = edid_width;
                 target_height = edid_height;

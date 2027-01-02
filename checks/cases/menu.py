@@ -245,7 +245,8 @@ def menu_countdown(t):
 def menu_timeout_values(t):
     """timeout reads leading digits and an optional fraction, ignores what
     follows, caps at 9999, and treats a value without digits as 0."""
-    for value, shown in (('10s', '10'), ('1e3', '1'), ('2,5', '2'), ('2.95', '2.95'), ('99999', '9999')):
+    for value, shown in (('10s', '10'), ('1e3', '1'), ('2,5', '2'), ('2.95', '2.95'), ('99999', '9999'),
+                         ('10.123456', '10.124'), ('1.999001', '2'), ('0.00001', '0.001'), ('2.34500', '2.345')):
         m = boot_menu(t, tree_menu(f'timeout: {value}\nserial: yes\n'))
         t.expect_eq(countdown_start(t, m), shown, f'timeout: {value} counts from {shown}')
         m.stop()
@@ -419,3 +420,19 @@ def menu_remember_last_entry(t):
     m = t.boot(disk, vars_file=m.workdir + '/vars.fd')
     t.expect_eq(booted_cmdline(t, m), 'last', '[spec] Last selected and booted when the timeout ran out')
 
+
+@check(ports=UEFI_PORTS, tags=['menu'])
+def menu_remember_removed_entry(t):
+    """A missing remembered entry leaves directories collapsed when counting
+    the entries for a numeric default_entry."""
+    settings = 'timeout: 0\nremember_last_entry: yes\n'
+    snapshots = menu_entry(1, 'Snapshots')
+    config = settings + 'default_entry: Snapshots/Old\n' + snapshots + menu_entry(2, 'Old', 'old')
+    m = boot_menu(t, config)
+    t.expect_eq(booted_cmdline(t, m), 'old', 'the entry to remember')
+    m.stop()
+
+    config = (settings + 'default_entry: 2\n' + snapshots + menu_entry(2, 'New', 'new')
+              + menu_entry(1, 'Normal', 'normal'))
+    m = boot_menu(t, config, vars_file=m.workdir + '/vars.fd')
+    t.expect_eq(booted_cmdline(t, m), 'normal', 'the second visible entry after removing Old')

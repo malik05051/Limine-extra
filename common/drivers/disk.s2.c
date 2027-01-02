@@ -1,9 +1,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdalign.h>
+#include <stdbool.h>
 #include <drivers/disk.h>
 #include <fs/file.h>
 #include <lib/libc.h>
+#include <lib/part.h>
 #if defined(BIOS)
 #  include <lib/real.h>
 #elif defined(UEFI)
@@ -61,23 +63,72 @@ struct dap {
 static const size_t xfer_sizes[] = { 1, 2, 4, 8, 16, 24, 32, 48, 64 };
 static uint8_t *xfer_buf = NULL;
 
-// Some BIOSes fail a transfer that crosses a 64KiB physical boundary (EDD
-// information flags bit 0 clear), so a buffer that does is passed over.
-static uint8_t *xfer_buf_alloc(void) {
-    for (;;) {
-        uint8_t *buf = conv_mem_alloc(XFER_BUF_SIZE);
+// A drive may fail a read for a passing reason, such as a motor that has yet
+// to spin up (Ralf Brown's Interrupt List 61, INT 13h AH=02h).
+#define READ_ATTEMPTS 3
 
-        if ((uintptr_t)buf / 0x10000 == ((uintptr_t)buf + XFER_BUF_SIZE - 1) / 0x10000) {
-            return buf;
+// "No Media In Device" (EDD-3 (T13 1572D revision 3), 8.22)
+#define ERROR_NO_MEDIA 0x31
+
+// Unless `fill` is -1, xfer_buf is filled with it before each attempt, as a
+// failed one may leave data behind. `error`, if not NULL, gets the code of the
+// last attempt that failed. The drive is reset after each, for the next read.
+static bool read_to_xfer_buf(
+    struct volume *volume,
+    uint64_t lba,
+    size_t count,
+    size_t attempts,
+    int fill,
+    uint8_t *error
+) {
+    for (size_t attempt = 1; ; attempt++) {
+        if (fill != -1) {
+            memset(xfer_buf, fill, XFER_BUF_SIZE);
+        }
+
+        // A failed read overwrites the packet's count (EDD-3 (T13 1572D
+        // revision 3), 8.18), so each attempt gets a new packet.
+        struct dap dap = { 0 };
+        dap.size = sizeof(struct dap);
+        dap.count = count;
+        dap.segment = rm_seg(xfer_buf);
+        dap.offset = rm_off(xfer_buf);
+        dap.lba = lba;
+
+        struct rm_regs r = { 0 };
+        r.eax = 0x4200;
+        r.edx = volume->drive;
+        r.esi = rm_off(&dap);
+        r.ds = rm_seg(&dap);
+        rm_int(0x13, &r, &r);
+
+        if ((r.eflags & EFLAGS_CF) == 0) {
+            return true;
+        }
+
+        uint8_t code = (r.eax >> 8) & 0xff;
+        if (error != NULL) {
+            *error = code;
+        }
+
+        // An empty drive stays empty, and some BIOSes take long to say so.
+        if (code == ERROR_NO_MEDIA) {
+            return false;
+        }
+
+        struct rm_regs reset_regs = { 0 };
+        reset_regs.edx = volume->drive;
+        rm_int(0x13, &reset_regs, &reset_regs);
+
+        if (attempt == attempts) {
+            return false;
         }
     }
 }
 
 static size_t fastest_xfer_size(struct volume *volume) {
-    struct dap dap = {0};
-
     if (xfer_buf == NULL) {
-        xfer_buf = xfer_buf_alloc();
+        xfer_buf = conv_mem_alloc(XFER_BUF_SIZE);
     }
 
     size_t fastest_size = 1;
@@ -88,26 +139,13 @@ static size_t fastest_xfer_size(struct volume *volume) {
             break;
         }
 
-        dap.size    = 16;
-        dap.count   = xfer_sizes[i];
-        dap.segment = rm_seg(xfer_buf);
-        dap.offset  = rm_off(xfer_buf);
-        dap.lba     = 0;
-
         uint64_t start_timestamp = rdtsc();
         for (size_t j = 0; j < XFER_BUF_SIZE / 512; j += xfer_sizes[i]) {
-            struct rm_regs r = {0};
-            r.eax = 0x4200;
-            r.edx = volume->drive;
-            r.esi = (uint32_t)rm_off(&dap);
-            r.ds  = rm_seg(&dap);
-            rm_int(0x13, &r, &r);
-            if (r.eflags & EFLAGS_CF) {
-                int ah = (r.eax >> 8) & 0xff;
-                print("Disk error %x. Drive %x", ah, volume->drive);
+            uint8_t error;
+            if (!read_to_xfer_buf(volume, j, xfer_sizes[i], READ_ATTEMPTS, -1, &error)) {
+                print("Disk error %x. Drive %x", error, volume->drive);
                 return 8;
             }
-            dap.lba += xfer_sizes[i];
         }
         uint64_t end_timestamp = rdtsc();
 
@@ -122,32 +160,23 @@ static size_t fastest_xfer_size(struct volume *volume) {
     return fastest_size;
 }
 
-int disk_read_sectors(struct volume *volume, void *buf, uint64_t block, size_t count) {
-    struct dap dap = {0};
-
+int disk_read_sectors(
+    struct volume *volume,
+    void *buf,
+    uint64_t block,
+    size_t count,
+    bool retry
+) {
     if (count * volume->sector_size > XFER_BUF_SIZE)
         panic(false, "XFER");
 
     if (xfer_buf == NULL) {
-        xfer_buf = xfer_buf_alloc();
+        xfer_buf = conv_mem_alloc(XFER_BUF_SIZE);
     }
 
-    dap.size    = 16;
-    dap.count   = count;
-    dap.segment = rm_seg(xfer_buf);
-    dap.offset  = rm_off(xfer_buf);
-    dap.lba     = block;
-
-    struct rm_regs r = {0};
-    r.eax = 0x4200;
-    r.edx = volume->drive;
-    r.esi = (uint32_t)rm_off(&dap);
-    r.ds  = rm_seg(&dap);
-
-    rm_int(0x13, &r, &r);
-
-    if (r.eflags & EFLAGS_CF) {
-        return DISK_FAILURE;
+    uint8_t error;
+    if (!read_to_xfer_buf(volume, block, count, retry ? READ_ATTEMPTS : 1, -1, &error)) {
+        return error == ERROR_NO_MEDIA ? DISK_NO_MEDIA : DISK_FAILURE;
     }
 
     if (buf != NULL)
@@ -157,32 +186,11 @@ int disk_read_sectors(struct volume *volume, void *buf, uint64_t block, size_t c
 }
 
 static bool detect_sector_size(struct volume *volume) {
-    struct dap dap = {0};
-
     if (xfer_buf == NULL) {
-        xfer_buf = xfer_buf_alloc();
+        xfer_buf = conv_mem_alloc(XFER_BUF_SIZE);
     }
 
-    dap.size    = 16;
-    dap.count   = 1;
-    dap.segment = rm_seg(xfer_buf);
-    dap.offset  = rm_off(xfer_buf);
-    dap.lba     = 0;
-
-    struct rm_regs r = {0};
-    r.eax = 0x4200;
-    r.edx = volume->drive;
-    r.esi = (uint32_t)rm_off(&dap);
-    r.ds  = rm_seg(&dap);
-
-    struct rm_regs r_copy = r;
-    struct dap dap_copy = dap;
-
-    memset(xfer_buf, 0, XFER_BUF_SIZE);
-
-    rm_int(0x13, &r, &r);
-
-    if (r.eflags & EFLAGS_CF) {
+    if (!read_to_xfer_buf(volume, 0, 1, READ_ATTEMPTS, 0, NULL)) {
         return false;
     }
 
@@ -194,14 +202,7 @@ static bool detect_sector_size(struct volume *volume) {
         }
     }
 
-    r = r_copy;
-    dap = dap_copy;
-
-    memset(xfer_buf, 0xff, XFER_BUF_SIZE);
-
-    rm_int(0x13, &r, &r);
-
-    if (r.eflags & EFLAGS_CF) {
+    if (!read_to_xfer_buf(volume, 0, 1, READ_ATTEMPTS, 0xff, NULL)) {
         return false;
     }
 
@@ -222,7 +223,7 @@ static bool detect_sector_size(struct volume *volume) {
     return true;
 }
 
-void disk_create_index(uint8_t boot_drive) {
+void disk_create_index(uint8_t boot_drive, bool booted_from_cd) {
     // Disk count (only non-removable) at 0040:0075
     uint8_t bda_disk_count = mminb(rm_desegment(0x0040, 0x0075));
 
@@ -284,16 +285,11 @@ void disk_create_index(uint8_t boot_drive) {
             block->sect_count = drive_params.lba_count * (block->sector_size / 512);
         }
 
-        // Detect optical drives via DPTE ATAPI bit (bit 6) or sector size heuristic
+        // Not every BIOS says that a CD drive is one, by the ATAPI bit of the
+        // DPTE or otherwise, but 2048-byte sectors do.
         bool is_atapi = (dpte != NULL && (dpte->flags & (1 << 6)));
-        block->is_optical = is_atapi || (block->sector_size == 2048 && is_removable);
-
-        // Ugly workaround for VMware, because it puts the optical drive at 0x9f but does
-        // not expose DPTE.
-        if (drive == 0x9f && block->sector_size == 2048) {
-            is_removable = true;
-            block->is_optical = true;
-        }
+        block->is_optical = is_atapi || block->sector_size == 2048
+                         || (booted_from_cd && drive == boot_drive);
 
         if (!is_removable && !block->is_optical) {
             // The count can omit the drive the BIOS just booted from, or be 0.
@@ -360,7 +356,16 @@ void disk_create_index(uint8_t boot_drive) {
 
 #if defined(UEFI)
 
-int disk_read_sectors(struct volume *volume, void *buf, uint64_t block, size_t count) {
+int disk_read_sectors(
+    struct volume *volume,
+    void *buf,
+    uint64_t block,
+    size_t count,
+    bool retry
+) {
+    // The firmware's drivers do their own retrying.
+    (void)retry;
+
     efi_status status;
 
     status = volume->block_io->read_blocks(volume->block_io,
@@ -884,13 +889,13 @@ static bool is_efi_handle_indexed(efi_handle handle) {
     return false;
 }
 
-// Halve the transfer size until the device reads it. index_disks() has
-// already read block 0 alone, so a failure here is down to the size. Reading
-// through the cache spares the partition table a second read.
+// Settle for the transfer size that the device reads, which volume_read()
+// halves until it does. index_disks() has already read block 0 alone, so a
+// failure here is down to the size.
 static void probe_xfer_size(struct volume *block) {
     uint8_t byte;
-    while (block->fastest_xfer_size > 1 && !volume_read(block, &byte, 0, 1)) {
-        block->fastest_xfer_size /= 2;
+    if (volume_read(block, &byte, 0, 1)) {
+        block->fastest_xfer_size = block->cached_count;
     }
 }
 
@@ -963,8 +968,8 @@ static bool index_disks(void) {
 
         struct volume *block = ext_mem_alloc(sizeof(struct volume));
 
-        bool is_optical = is_efi_handle_optical(handles[i]) ||
-                          (drive->media->read_only && drive->media->block_size == 2048);
+        bool is_optical = is_efi_handle_optical(handles[i])
+                       || drive->media->block_size == 2048;
 
         if (is_optical) {
             block->index = optical_indices++;

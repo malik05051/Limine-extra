@@ -6,13 +6,23 @@ on:
     branches: [ '**' ]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   run_checks:
     name: Run the checks (${{ matrix.toolchain }}, ${{ matrix.port }})
     runs-on: ubuntu-latest
+    # A pull request from a branch of this repository has its pushes checked.
+    if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository }}
     container: archlinux:latest
     env:
+      NEPHRITE_VERSION: 0.7.3
       GCC_VERSION: 16.2.0
+      GCC_B2SUM_x86_64: 32d9a249b32456a2051e75206d393ebf94b14febca6be5eb80c3e7cbaae2ff5b29cd98fab175a31f85cb6055c5680f61fd802400bc3a557b0d6737e618611580
+      GCC_B2SUM_aarch64: 96c5c213e1173e727e1661112616cc21ed47f6153cc66cc3075847e9951373087a26c5a02d84164e1dd55d6ced5f3bdc8cb583fc726a28af2b0b92ed3f0c933c
+      GCC_B2SUM_riscv64: f96599e76bc84b33a825df94a6ca69bc19939c1b7d6d27e8683b793f8b4bdfcdba8f206bd077f58da32c3a4994b44dbbb2046cc9b54d8ac11372fc673c793b3a
+      GCC_B2SUM_loongarch64: 2bfd3084c1d03a7b5e255713aafa39f5626cd4cf10a0dee3033040ca4c23d5dd4f5844938b889dace601b8c2196778bbc80bca8870aa4d14ad22ccf6f7fc1eb2
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +52,7 @@ jobs:
 
     steps:
       - name: Install dependencies
-        run: pacman --noconfirm -Syu && pacman --needed --noconfirm -S base-devel git autoconf automake nasm curl mtools llvm clang lld python b3sum libisoburn sbsigntools swtpm qemu-system-x86 qemu-system-x86-firmware qemu-system-aarch64 qemu-system-riscv qemu-system-riscv-firmware qemu-system-loongarch64
+        run: pacman --noconfirm -Syu && pacman --needed --noconfirm -S base-devel git autoconf automake nasm curl mtools llvm clang lld python b3sum libisoburn swtpm qemu-system-x86 qemu-system-x86-firmware qemu-system-aarch64 qemu-system-riscv qemu-system-riscv-firmware qemu-system-loongarch64 github-cli
 
       - name: Checkout code
         uses: actions/checkout@v7
@@ -51,17 +61,31 @@ jobs:
       - name: Download the GCC cross toolchain
         if: ${{ matrix.toolchain == 'gnu' }}
         run: |
-          curl -Lo gcc.tar.gz https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/${{ env.GCC_VERSION }}/x86_64-gcc-${{ env.GCC_VERSION }}-nolibc-${{ matrix.gnu_arch }}-linux.tar.gz
+          curl -fLo gcc.tar.gz https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/${{ env.GCC_VERSION }}/x86_64-gcc-${{ env.GCC_VERSION }}-nolibc-${{ matrix.gnu_arch }}-linux.tar.gz
+          b2sum gcc.tar.gz | grep -q ${{ env[format('GCC_B2SUM_{0}', matrix.gnu_arch)] }}
           tar -xf gcc.tar.gz
           echo "$(pwd -P)/gcc-${{ env.GCC_VERSION }}-nolibc/${{ matrix.gnu_arch }}-linux/bin" >> "$GITHUB_PATH"
 
+      # This fork of QEMU emulates confidential computing guests, which QEMU
+      # does not. Its libraries come with QEMU's package.
+      - name: Download Nephrite
+        if: ${{ matrix.port == 'uefi-x86-64' || matrix.port == 'uefi-aarch64' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="nephrite-$NEPHRITE_VERSION-linux-x86_64"
+          curl -fLO "https://github.com/Nephrite-Project/Nephrite/releases/download/v$NEPHRITE_VERSION/$name.tar.xz"
+          gh release verify-asset "v$NEPHRITE_VERSION" "$name.tar.xz" --repo Nephrite-Project/Nephrite
+          tar -xf "$name.tar.xz"
+          echo "LIMINE_CHECK_CC_QEMU=$(pwd -P)/$name/bin/nephrite-system-" >> "$GITHUB_ENV"
+
       - name: Build the bootloader (LLVM)
         if: ${{ matrix.toolchain == 'llvm' }}
-        run: ./bootstrap && ./configure --enable-werror --enable-all && make all -j$(nproc)
+        run: ./bootstrap && ./configure --enable-werror --enable-all --enable-tests && make all -j$(nproc)
 
       - name: Build the bootloader (GNU)
         if: ${{ matrix.toolchain == 'gnu' }}
-        run: ./bootstrap && ./configure TOOLCHAIN_FOR_TARGET=${{ matrix.gnu_arch }}-linux- --enable-werror ${{ matrix.gnu_ports }} && make all -j$(nproc)
+        run: ./bootstrap && ./configure TOOLCHAIN_FOR_TARGET=${{ matrix.gnu_arch }}-linux- --enable-werror --enable-tests ${{ matrix.gnu_ports }} && make all -j$(nproc)
 
       # The checks' timeouts are set for machines faster than GitHub's runners.
       - name: Run the checks for ${{ matrix.port }}

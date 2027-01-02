@@ -11,9 +11,9 @@ extern _GLOBAL_OFFSET_TABLE_
 ; Where this part sits in the protected-mode payload.
 %define PART_A_OFFSET 0x400
 
-section .entry
-global _start32
-_start32:
+section .entry progbits alloc exec nowrite align=16
+global _start
+_start:
     ; Finding out where we run takes a call, so borrow the zero page's 4-byte
     ; scratch field (Linux Documentation/arch/x86/zero-page.rst) as its stack.
     lea esp, [esi + 0x1e4 + 4]
@@ -22,7 +22,7 @@ _start32:
     call .here
 .here:
     pop edx
-    lea eax, [edx - (.here - _start32) - PART_A_OFFSET]
+    lea eax, [edx - (.here - _start) - PART_A_OFFSET]
     add edx, _GLOBAL_OFFSET_TABLE_ + $$ - .here wrt ..gotpc
     lea esp, [edx + stack_top wrt ..gotoff]
     push eax
@@ -58,6 +58,10 @@ _start32:
     movzx ecx, word [esp]
     mov [eax + 19 * 8], ecx
     add esp, 8
+    mov ebx, eax
+    mov ecx, 0xc0000080
+    rdmsr
+    mov [ebx + 17 * 8], eax
     call stub_main
 .halt:
     cli

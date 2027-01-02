@@ -1,9 +1,9 @@
 from harness.api import check
 from harness.media import Disk, Fat, HostFile, Part, Tree, ESP_TYPE, BASIC_DATA_TYPE
-from harness.ports import ALL_PORTS, UEFI_PORTS
+from harness.ports import ALL_PORTS, UEFI_PORTS, quoted
 from harness import media
 from harness.report import unescape
-from cases._common import entry, kernel_file, wait_panic
+from cases._common import boot_kernel, check_report_clean, entry, kernel_file, wait_panic
 
 # The configuration file: where it is found and how it is read. Expectations
 # come from CONFIG.md unless marked [intent].
@@ -66,18 +66,22 @@ def config_efi_app_directory(t):
     efi_name = t.port.efi_name
     arch = {'uefi-ia32': 'ia32', 'uefi-x86-64': 'x86_64'}.get(t.port.name, t.port.arch)
     probe = HostFile(t.env.payload('efi', arch, 'efiprobe.efi'))
-    for with_app_config, want in ((True, 'app directory'), (False, 'boot directory')):
+    # With 110 bytes between /EFI/ and /limine.conf, the NUL is byte 128.
+    cases = [('custom', True, 'app directory'), ('custom', False, 'boot directory'),
+             ('d' * 110, True, 'app directory')]
+    for directory, with_app_config, want in cases:
         tree = Tree()
         tree.add('/boot/kernel.elf', HostFile(kernel_file(t, 'full')))
         tree.add('/EFI/BOOT/' + efi_name, probe)
-        tree.add('/efiprobe.cmd', f'name:outer chain:\\EFI\\custom\\{efi_name}\n')
-        tree.add('/EFI/custom/' + efi_name, HostFile(t.env.bin(efi_name)))
+        tree.add('/efiprobe.cmd', f'name:outer chain:\\EFI\\{directory}\\{efi_name}\n')
+        tree.add(f'/EFI/{directory}/{efi_name}', HostFile(t.env.bin(efi_name)))
         if with_app_config:
-            tree.add('/EFI/custom/limine.conf', kernel_config('app directory'))
+            tree.add(f'/EFI/{directory}/limine.conf', kernel_config('app directory'))
         tree.add('/EFI/BOOT/limine.conf', kernel_config('EFI/BOOT'))
         tree.add('/boot/limine.conf', kernel_config('boot directory'))
         m = t.boot(t.boot_disk(tree))
-        t.expect_eq(booted_cmdline(t, m), want, f'app directory config {"present" if with_app_config else "absent"}')
+        t.expect_eq(booted_cmdline(t, m), want,
+                    f'{len(directory)}-byte directory name, config present: {with_app_config}')
         m.stop()
 
 
@@ -132,7 +136,7 @@ def config_from_smbios(t):
         f.write('limine:config:' + kernel_config('from SMBIOS', path=path))
     tree = with_kernel(t)
     tree.add('/boot/limine.conf', kernel_config('from the disk'))
-    m = t.boot(t.boot_disk(tree), smbios=[f'type=11,path={smbios_file}'])
+    m = t.boot(t.boot_disk(tree), smbios=[f'type=11,path={quoted(smbios_file)}'])
     t.expect_eq(booted_cmdline(t, m), 'from SMBIOS', 'config taken from SMBIOS')
 
 
@@ -148,7 +152,7 @@ def config_from_smbios_out_of_reach(t):
         f.write('limine:config:' + kernel_config('from SMBIOS'))
     m = probe_then_limine(t, 'tables smbios3:fffffffffffff000:2000', kernel_config('from the disk'),
                           {'/boot/kernel.elf': HostFile(kernel_file(t, 'full'))},
-                          smbios=[f'type=11,path={smbios_file}'])
+                          smbios=[f'type=11,path={quoted(smbios_file)}'])
     cmdline = booted_cmdline(t, m)
     text = m.stream(t.kernel_channel).text()
     t.check('K smbios3=0' in text.splitlines(), 'the probe put its entry point in place')
@@ -197,12 +201,41 @@ def config_aliases(t):
     t.expect_eq(cmdline, 'through the aliases', 'command line')
 
 
+def long_text(length):
+    return ''.join(chr(ord('a') + i % 26) for i in range(length))
+
+
 @check(ports=ALL_PORTS, tags=['config'])
-def config_value_truncation(t):
-    """An option's value is truncated at 4095 characters."""
-    long = ''.join(chr(ord('a') + i % 26) for i in range(5000))
-    cmdline, _ = boot_config(t, kernel_config(long))
-    t.expect_eq(cmdline, long[:4095], 'command line truncated to 4095 characters')
+def config_long_values(t):
+    """An option's value is never truncated: a long command line and the
+    strings of modules, longer and shorter ones in turn, arrive whole."""
+    strings = [long_text(n) for n in (6000, 3, 8000, 4095, 4096)]
+    cmdline = long_text(5003)
+    r, _, _ = boot_kernel(t, cmdline=cmdline,
+                          modules=[(f'/boot/m{i}.bin', b'module', s) for i, s in enumerate(strings)])
+    check_report_clean(t, r)
+    t.expect_eq(unescape(r['cmdline']), cmdline, 'command line')
+    for i, s in enumerate(strings):
+        t.expect_eq(unescape(r[f'module.{i:02d}.string']), s, f'string of {len(s)} characters')
+
+
+@check(ports=ALL_PORTS, tags=['config', 'menu'])
+def config_long_values_after_return(t):
+    """Long values are also whole once a boot that failed after reading some
+    has returned to the menu."""
+    cmdline = long_text(8000)
+    config = ('timeout: no\n' + entry('Fails', path='boot():/boot/missing.elf', cmdline=long_text(5003))
+              + entry('Boots', path='boot():/boot/kernel.elf', cmdline=cmdline))
+    tree = with_kernel(t)
+    tree.add('/boot/limine.conf', config)
+    m = t.boot(t.boot_disk(tree))
+    wait_menu(t, m)
+    m.press('ret')
+    wait_panic(t, m)
+    m.press('ret')
+    wait_menu(t, m)
+    m.press('down', 'ret')
+    t.expect_eq(booted_cmdline(t, m), cmdline, 'command line')
 
 
 @check(ports=ALL_PORTS, tags=['config'])
@@ -379,6 +412,17 @@ def config_default_entry(t):
         m.stop()
 
 
+@check(ports=ALL_PORTS, tags=['config'])
+def config_default_entry_long_path(t):
+    """A default_entry path is followed to its end, however long."""
+    directory, name = long_text(1500), long_text(4000)
+    config = (f'timeout: 0\ndefault_entry: {directory}/{name}2\n' + entry('First', path='boot():/boot/kernel.elf')
+              + f'/{directory}\n' + ''.join('/' + entry(name + n, path='boot():/boot/kernel.elf', cmdline=n)
+                                            for n in ('1', '2')))
+    cmdline, _ = boot_config(t, config)
+    t.expect_eq(cmdline, '2', 'the entry booted')
+
+
 def wait_menu(t, m, timeout=30):
     """Wait for the boot menu, keyboard help and all, on the screen."""
     return t.wait_text(m, 'ARROWS', timeout)
@@ -388,7 +432,8 @@ def wait_menu(t, m, timeout=30):
 def config_default_entry_unbootable(t):
     """A default_entry naming nothing bootable, an index or path matching
     nothing or a directory, disables autoboot even with timeout 0."""
-    for default in ('0', '9', 'Nope', 'Directory/Nope', 'Directory'):
+    # Truncating the last two indices to 32 bits would select 3 and Same#1.
+    for default in ('0', '9', 'Nope', 'Directory/Nope', 'Directory', '4294967299', 'Same#4294967297'):
         tree = with_kernel(t)
         tree.add('/boot/limine.conf', tree_config(default))
         m = t.boot(t.boot_disk(tree))

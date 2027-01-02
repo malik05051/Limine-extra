@@ -4,10 +4,11 @@ import importlib
 import json
 import multiprocessing
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
-import threading
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -37,12 +38,22 @@ def painter(stream):
     return lambda text, code: text
 
 
+def make(env, *args, **kwargs):
+    # Some systems call GNU make gmake.
+    program = os.environ.get('MAKE') or shutil.which('gmake') or 'make'
+    # Before GNU make 4.4, a jobserver is a pair of file descriptors, which are
+    # not open here, so a make that is told of them warns.
+    flags = re.sub(r' ?--jobserver-\S+', '', os.environ.get('MAKEFLAGS', ''))
+    return subprocess.run([program, '-C', env.builddir, *args], env=dict(os.environ, MAKEFLAGS=flags), **kwargs)
+
+
+def fetch_firmware(env):
+    if make(env, '-s', 'edk2-ovmf-bins').returncode != 0:
+        raise SystemExit('fetching the UEFI firmware failed')
+
+
 def build_payloads(env, jobs):
-    # The build tree's make knows the toolchain that builds Limine, and the
-    # ports it builds. It is GNU make, which some systems call gmake.
-    make = os.environ.get('MAKE') or shutil.which('gmake') or 'make'
-    argv = [make, '-C', env.builddir, f'-j{jobs}', 'check-payloads']
-    res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    res = make(env, f'-j{jobs or ""}', 'check-payloads', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if res.returncode != 0:
         sys.stdout.write(res.stdout.decode(errors='replace'))
         raise SystemExit('building the check payloads failed')
@@ -62,6 +73,10 @@ class Result:
         return f'{self.check.full_name}[{self.port}]'
 
 
+class OutOfTime(BaseException):
+    """Not an Exception, as checks and the harness catch those."""
+
+
 def run_one(env, check, port, coverage, keep):
     workdir = os.path.join(env.outdir, check.full_name, port)
     if os.path.exists(workdir):
@@ -69,32 +84,34 @@ def run_one(env, check, port, coverage, keep):
     ctx = api.Context(env, PORTS[port], workdir, coverage=coverage, budget=check.timeout)
     start = time.monotonic()
     status, detail = 'PASS', ''
-    done = threading.Event()
 
-    def watchdog():
-        while not done.wait(1):
-            if time.monotonic() > ctx.deadline:
-                ctx.soft_failures.append(f'check exceeded its {check.timeout}s budget for one machine')
-                ctx.stop_all()
-                return
+    def watchdog(signum, frame):
+        if time.monotonic() > ctx.deadline:
+            raise OutOfTime(f'check exceeded its {check.timeout}s budget for one machine')
 
-    wd = threading.Thread(target=watchdog, daemon=True)
-    wd.start()
+    # Only a signal ends a check that waits for a program or for QEMU.
+    signal.signal(signal.SIGALRM, watchdog)
     try:
-        check.func(ctx)
+        signal.setitimer(signal.ITIMER_REAL, 1, 1)
+        try:
+            check.func(ctx, **check.args)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
         if ctx.soft_failures:
             status = 'FAIL'
             detail = '\n'.join(ctx.soft_failures)
     except api.Skip as e:
-        status, detail = 'SKIP', str(e)
+        if ctx.soft_failures:
+            status, detail = 'FAIL', '\n'.join(ctx.soft_failures)
+        else:
+            status, detail = 'SKIP', str(e)
     except (api.CheckFailure, AssertionError, api.CheckTimeout) as e:
         status = 'FAIL'
         detail = '\n'.join(ctx.soft_failures + [f'{e.__class__.__name__}: {e}'])
-    except Exception:
+    except (Exception, OutOfTime):
         status = 'ERROR'
         detail = '\n'.join(ctx.soft_failures + [traceback.format_exc()])
     finally:
-        done.set()
         if status in ('FAIL', 'ERROR'):
             for i, m in enumerate(ctx.machines):
                 try:
@@ -121,14 +138,34 @@ def run_one(env, check, port, coverage, keep):
     return Result(check, port, status, detail, duration, workdir)
 
 
+def select(checks, patterns, tags):
+    """The checks that match one of patterns and have one of tags, if given. A
+    pattern or tag that fits no check is a typing mistake, and a ValueError."""
+    def named(check, pattern):
+        return fnmatch.fnmatch(check.full_name, pattern) or pattern in check.full_name
+
+    for pattern in patterns:
+        if not any(named(c, pattern) for c in checks):
+            raise ValueError(f'no check matches {pattern!r}')
+    for tag in tags:
+        if not any(tag in c.tags for c in checks):
+            raise ValueError(f'no check has the tag {tag!r}')
+    selected = [c for c in checks if (not patterns or any(named(c, p) for p in patterns))
+                and (not tags or set(tags) & set(c.tags))]
+    if not selected:
+        raise ValueError('no check matches both -k and -t')
+    return selected
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Run the Limine checks under QEMU.')
     ap.add_argument('-k', '--filter', action='append', default=[],
                     help='only checks whose name matches this glob (repeatable)')
-    ap.add_argument('-p', '--port', action='append', default=[],
+    ap.add_argument('-p', '--port', action='append', default=[], choices=PORTS, metavar='PORT',
                     help=f'only these ports ({", ".join(PORTS)})')
     ap.add_argument('-t', '--tag', action='append', default=[], help='only checks with this tag')
-    ap.add_argument('-j', '--jobs', type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)))
+    ap.add_argument('-j', '--jobs', type=int, nargs='?', default=1,
+                    help='how many checks to run at a time, all if no number is given (default: 1)')
     ap.add_argument('--builddir', help='Limine build directory (default: the source tree)')
     ap.add_argument('--outdir', help='where results go (default: <builddir>/checks-results)')
     ap.add_argument('--ovmfdir', help='directory with the UEFI firmware images')
@@ -138,9 +175,14 @@ def main(argv=None):
     ap.add_argument('--coverage', action='store_true',
                     help='record executed Limine code and report line coverage')
     args = ap.parse_args(argv)
+    if args.jobs is not None and args.jobs < 1:
+        ap.error('-j takes a positive number')
 
     env = Env(args.builddir, args.outdir, args.ovmfdir)
-    checks = load_cases()
+    try:
+        checks = select(load_cases(), args.filter, args.tag)
+    except ValueError as e:
+        ap.error(str(e))
     selected = []
     # Unless asked for by name, ports the build left out are left out here.
     unbuilt = set()
@@ -148,26 +190,23 @@ def main(argv=None):
         if not args.port and not os.path.exists(env.bin(port.efi_name if port.is_uefi else 'limine-bios.sys')):
             unbuilt.add(name)
     for c in checks:
-        if args.filter and not any(fnmatch.fnmatch(c.full_name, f) or f in c.full_name
-                                   for f in args.filter):
-            continue
-        if args.tag and not set(args.tag) & set(c.tags):
-            continue
         for p in c.ports:
             if (args.port and p not in args.port) or p in unbuilt:
                 continue
             selected.append((c, p))
     if unbuilt:
-        print(f'not built, left out: {", ".join(sorted(unbuilt))}')
+        print(f'not built, left out: {", ".join(sorted(unbuilt))}', flush=True)
 
     if args.list:
         for c, p in selected:
             print(f'{c.full_name}[{p}]')
         return 0
 
+    if args.ovmfdir is None and any(PORTS[p].is_uefi for _, p in selected):
+        fetch_firmware(env)
     if not args.no_build:
         print('Building the programs the checks boot', flush=True)
-        build_payloads(env, args.jobs * 2)
+        build_payloads(env, args.jobs)
 
     coverage = None
     if args.coverage:
@@ -193,9 +232,10 @@ def main(argv=None):
     # Details line up with the check's name, after its count, status and time.
     indent = ' ' * len(f'[{total}/{total}] {"PASS":5} {0:6.1f}s  ')
     used = {p for _, p in selected}
+    jobs = args.jobs or total
     print(f'Running {total} check runs on {", ".join(p for p in PORTS if p in used)}, '
-          f'{args.jobs} at a time\n', flush=True)
-    with ProcessPoolExecutor(max_workers=args.jobs, mp_context=multiprocessing.get_context('forkserver')) as pool:
+          f'{jobs} at a time\n', flush=True)
+    with ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context('forkserver')) as pool:
         futures = [pool.submit(run_one, env, c, p, coverage, args.keep) for c, p in selected]
         for done, future in enumerate(as_completed(futures), 1):
             r = future.result()

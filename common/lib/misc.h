@@ -24,6 +24,13 @@ extern uint32_t efi_desc_ver;
 extern bool efi_boot_services_exited;
 bool efi_leave_boot_services(void);
 
+#if defined(__x86_64__)
+    // efi_leave_boot_services() splits unaccepted memory (UEFI 2.11 section
+    // 7.2) into entries of whole units of this size, and of what is less at
+    // either end.
+#   define MISC_UNACCEPTED_UNIT ((uint64_t)0x200000)
+#endif
+
 // Room for the map efi_leave_boot_services() rebuilds out of a firmware map of
 // mmap_size bytes, or 0 if that overflows.
 size_t efi_rebuilt_mmap_max_size(size_t mmap_size);
@@ -44,6 +51,7 @@ extern uintptr_t __stack_chk_guard;
 void reseed_stack_guard(void);
 
 extern bool quiet, terse, serial, editor_enabled, help_hidden, hash_mismatch_panic, secure_boot_active, measured_boot, firmware_logo;
+extern bool misc_firmware_secure_boot;
 
 // What is drawn rather than where it goes: a COM_OUTPUT build sets this on
 // every port and transmits on BIOS alone.

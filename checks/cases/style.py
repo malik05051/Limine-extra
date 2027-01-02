@@ -3,10 +3,10 @@ import subprocess
 import sys
 
 from harness.api import check
-from harness.env import SRCDIR
+from harness.env import SRCDIR, optional
 
-# checks/check-style, which holds the code to the style rules of
-# CONTRIBUTING.md that no older code breaks, and the code it checks.
+# checks/check-style, which holds the code to the style rules that no older
+# code breaks, and the code it checks.
 
 CHECKER = os.path.join(SRCDIR, 'checks', 'check-style')
 
@@ -28,6 +28,14 @@ FOLLOW = {
                              '#define LIB__LICENSED_H\n\n#endif\n',
     'common/libc-compat/stdio.h': '#ifndef STDIO_H\n#define STDIO_H\n\n#endif\n',
     'checks/sim/stubs/sys/stub.h': '#ifndef SYS__STUB_H\n#define SYS__STUB_H\n\n#endif\n',
+    'common/lib/libc.c': '#include <stdio.h>\n#include <lib/libc.h>\n',
+    'common/libraries.c': '#include <efi.h>\n'
+                          '#include <flanterm_backends/fb.h>\n'
+                          '#include <libfdt.h>\n'
+                          '#include <lib/libc.h>\n'
+                          '/*\n#include <stdio.h>\n*/\n'
+                          'const char *header = "#include <stdio.h>";\n',
+    'host/tool.c': '#include <stdio.h>\n',
     'host/tool.h': '#ifndef TOOL_H\n#define TOOL_H\n\n#endif\n',
     'config.h.in': '#ifndef CONFIG_H\n#define CONFIG_H\n\n#define X "@X@"\n\n#endif\n',
     'common/lib/macros.aarch64_asm.h': '#ifndef LIB__MACROS_AARCH64_ASM_H\n'
@@ -46,6 +54,7 @@ FOLLOW = {
                        'int fp;\n',
     'common/frames.asm_riscv64': '        mv      s0, zero // Not fp.\n',
     'common/frames.asm_aarch64': '        mov     fp, xzr\n',
+    'checks/frames_aarch64.S': '    mov fp, xzr\n',
     'common/returns.asm_x86_64': 'bits 64\n'
                                  '    o64 retf ; Not retfq.\n'
                                  '    iretq\n'
@@ -92,8 +101,22 @@ BREAK = {
                                'a bare `#endif`'),
     'test/test.h': ('#ifndef TEST__TEST_H\n#define TEST__TEST_H\n\n#endif\n',
                     'test/test.h: the include guard is not `#ifndef TEST_H`'),
+    'common/compat.c': ('#include <stddef.h>\n#include <stdio.h>\n',
+                        'common/compat.c:2: `<stdio.h>`'),
+    'common/quoted.c': ('#if defined(A)\n#   include "stdio.h"\n#endif\n',
+                        'common/quoted.c:2: `"stdio.h"`'),
+    'checks/part.c': ('#include <efi/efierr.h>\n',
+                      'checks/part.c:1: `<efi/efierr.h>`'),
+    'common/env.c': ('#include <libfdt.h>\n#include <libfdt_env.h>\n',
+                     'common/env.c:2: `<libfdt_env.h>`'),
+    'common/private.c': ('#include <flanterm_private.h>\n',
+                         'common/private.c:1: `<flanterm_private.h>`'),
+    'common/backend.c': ('#include <flanterm_backends/fb_private.h>\n',
+                         'common/backend.c:1: `<flanterm_backends/fb_private.h>`'),
     'common/frame.asm_uefi_riscv64': ('        mv      fp, zero\n',
                                       'common/frame.asm_uefi_riscv64:1: `fp`'),
+    'checks/frame_riscv64.S': ('_start:\n    mv fp, zero // Clears s0.\n',
+                               'checks/frame_riscv64.S:2: `fp`'),
     'common/frame.c': ('#if defined(__x86_64__)\n#elif defined(__riscv)\n'
                        '#if 1\n#endif\n'
                        'void frame(void) {\n    asm volatile ("mv fp, zero");\n}\n#endif\n',
@@ -120,11 +143,8 @@ def make_repo(t, files):
     repo = t.path('repo')
 
     def git(*args):
-        try:
-            res = subprocess.run(['git', *args], cwd=repo, env=GIT_ENV, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT)
-        except OSError:
-            t.skip('no git')
+        res = subprocess.run([optional('git'), *args], cwd=repo, env=GIT_ENV, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
         t.require(res.returncode == 0, f'git {" ".join(args)} failed: {res.stdout.decode()}')
 
     for name, text in files.items():
@@ -141,7 +161,7 @@ def make_repo(t, files):
 @check(ports=['bios'], tags=['ci'])
 def style_tree_follows(t):
     """Limine's own code keeps every rule the check holds it to."""
-    res = subprocess.run(['git', '-C', SRCDIR, 'rev-parse', '--git-dir'], stdout=subprocess.PIPE,
+    res = subprocess.run([optional('git'), '-C', SRCDIR, 'rev-parse', '--git-dir'], stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL)
     if res.returncode != 0:
         t.skip('the source tree is not a git checkout')

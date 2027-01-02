@@ -32,8 +32,10 @@ void linux_install_efi_tpm_event_log(void) {
         printv("linux: TPM event log is empty, not passing it on\n");
         goto out;
     }
-    // The pre-boot events are part of the log, so both sizes fit the fields.
-    if (log_size > UINT32_MAX - sizeof(*table) || preboot_size > log_size) {
+    // A truncated log can be smaller than the pre-boot events, so neither size
+    // bounds the other.
+    if (log_size > UINT32_MAX - sizeof(struct linux_efi_tpm_event_log)
+     || preboot_size > UINT32_MAX) {
         printv("linux: TPM event log is too large to pass on\n");
         goto out;
     }
@@ -63,6 +65,16 @@ void linux_install_efi_tpm_event_log(void) {
 
 out:
     tpm_release_event_log();
+}
+
+// The values are those of Linux's efi_secureboot_mode enum: 0 is unset, 2 is
+// disabled, and 3 is enabled. Secure Boot that only the firmware enforces is
+// neither of the latter: nothing has vouched for the kernel.
+uint8_t linux_secure_boot_mode(void) {
+    if (secure_boot_active) {
+        return 3;
+    }
+    return misc_firmware_secure_boot ? 0 : 2;
 }
 
 #endif

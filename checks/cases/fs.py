@@ -4,6 +4,7 @@ import subprocess
 
 from harness.api import check
 from harness import media
+from harness.env import optional
 from harness.media import Disk, Fat, HostFile, Iso, Part, Tree, BASIC_DATA_TYPE, ESP_TYPE
 from harness.ports import ALL_PORTS, Drive
 from harness.report import fnv1a, unescape
@@ -81,8 +82,8 @@ def fs_fat_names(t):
 def patch_long_name(path, field, units):
     """In the FAT image at path, the long name whose first five characters
     are field given the UTF-16 code units for its first len(units)
-    characters instead: names mtools cannot write, such as those holding
-    surrogates. The five sit together in a long name entry, as no others do."""
+    characters instead, for names past Latin-1, which mtools may be unable to
+    write. The five sit together in a long name entry, as no others do."""
     with open(path, 'r+b') as f:
         image = bytearray(f.read())
         old = field.encode('utf-16-le')
@@ -154,11 +155,13 @@ def fs_fat_unicode_names(t):
     """Long names are UTF-16 (Microsoft FAT Specification of 30 August 2005,
     section 7), matched against paths in UTF-8: names of two and three byte
     characters, and of one past the BMP, held as a surrogate pair. A
-    surrogate without its other half reads as U+FFFD [intent]."""
-    names = {'é-two-bytes.bin': None, '日本-three.bin': None, 'QQ-emoji.bin': ('QQ-em', [0xd83d, 0xde00]),
-             'H-lone-high.bin': ('H-lon', [0xd800]), 'L-lone-low.bin': ('L-lon', [0xdc00])}
-    read_as = {'QQ-emoji.bin': '😀-emoji.bin', 'H-lone-high.bin': '�-lone-high.bin',
-               'L-lone-low.bin': '�-lone-low.bin'}
+    surrogate without its other half reads as U+FFFD [intent]. The 255
+    code units a name can hold are not a limit on its size in UTF-8."""
+    names = {'é-two-bytes.bin': None, 'é' * 140 + '.bin': None, 'JJ-three.bin': ('JJ-th', [0x65e5, 0x672c]),
+             'QQ-emoji.bin': ('QQ-em', [0xd83d, 0xde00]), 'H-lone-high.bin': ('H-lon', [0xd800]),
+             'L-lone-low.bin': ('L-lon', [0xdc00])}
+    read_as = {'JJ-three.bin': '日本-three.bin', 'QQ-emoji.bin': '😀-emoji.bin',
+               'H-lone-high.bin': '�-lone-high.bin', 'L-lone-low.bin': '�-lone-low.bin'}
     tree = kernel_tree(t)
     mods = []
     for i, name in enumerate(names):
@@ -214,9 +217,67 @@ def fs_fat32_active_fat(t):
                 'FAT 2 of 2 active: no FAT volume, so no such label')
 
 
+@check(ports=ALL_PORTS, tags=['fs', 'hostile'])
+def fs_fat32_few_clusters(t):
+    """A volume laid out as FAT32, BPB_FATSz16 being 0, is read as that though
+    it has fewer clusters than the type takes (Microsoft FAT Specification of
+    30 August 2005, section 3.5), so that small volumes made as FAT32 can be
+    read [user]."""
+    from cases.partitions import boot_with_data_disks, check_modules
+    data = b'on a small FAT32 volume\n' * 100
+    disk = Disk('gpt', 32, parts=[Part(size_mb=16, fs=Fat(32, label='FEW32', files={'/m.bin': data},
+                                                          cluster_sectors=1, few_clusters=True),
+                                       type=BASIC_DATA_TYPE)])
+    try:
+        disks = [('FEW32', data, disk.build(t.path('few32.img'), t.workdir))]
+    except ValueError as e:
+        t.skip(f'mtools is too old: {e}')
+    check_modules(t, boot_with_data_disks(t, disks), disks)
+
+
+@check(ports=ALL_PORTS, tags=['fs'])
+def fs_fat_last_clusters(t):
+    """[spec] Clusters up to FF5h on FAT12 and FFF5h on FAT16 hold data as any
+    other (Microsoft FAT Specification of 30 August 2005, section 4.1): a
+    module in the last eight of a volume that has them all loads."""
+    from cases.partitions import boot_with_data_disks, check_modules
+    disks = []
+    for fat, sectors, cluster, clusters in ((12, 16396, 2048, 4084), (16, 66070, 512, 65524)):
+        label = f'LAST{fat}'
+        data = b''.join(b'%07d\n' % i for i in range(cluster))
+        files = {'/fill': bytes((clusters - 8) * cluster), '/m.bin': data}
+        disk = Disk('gpt', 40, parts=[Part(size_sectors=sectors, type=BASIC_DATA_TYPE,
+                                           fs=Fat(fat, label=label, files=files, cluster_sectors=cluster // 512))])
+        path = disk.build(t.path(f'{label}.img'), t.workdir)
+        chain = media.mtools('mshowfat', path, disk.parts[0].start_sector * 512, '::/m.bin').decode()
+        # Older releases of mtools ignore the cluster size asked for on FAT16.
+        if f'<{clusters - 6}-{clusters + 1}>' not in chain:
+            t.skip(f'mtools left the last clusters of {label} unused: {chain.strip()}')
+        disks.append((label, data, path))
+    check_modules(t, boot_with_data_disks(t, disks), disks)
+
+
 def iso_boot(t, tree, **iso_kwargs):
     iso = t.iso(tree, **iso_kwargs)
     return t.boot(cdrom=iso)
+
+
+@check(ports=ALL_PORTS, tags=['fs'])
+def fs_directory_as_file(t):
+    """Neither a FAT directory nor an ISO 9660 one is a module."""
+    config = modules_config([('boot():/boot', None)])
+    for optical in (False, True):
+        tree = kernel_tree(t)
+        if optical:
+            tree.add('/boot/limine.conf', config)
+            m = iso_boot(t, tree)
+        else:
+            t.limine_files(config, tree)
+            m = t.boot(t.boot_disk(tree))
+        message, _ = wait_panic(t, m)
+        t.expect_eq(message, 'limine: Failed to open module with path `boot():/boot`. Is the path correct?',
+                    'ISO 9660 directory' if optical else 'FAT directory')
+        m.stop()
 
 
 @check(ports=ALL_PORTS, tags=['fs'])
@@ -225,10 +286,14 @@ def fs_iso9660_rock_ridge(t):
     data = b'rock ridge module\n' * 40
     tree = kernel_tree(t)
     tree.add('/Mixed/Case-Name.Module', data)
-    tree.add('/boot/limine.conf', modules_config([('boot():/Mixed/Case-Name.Module', 'rr')]))
+    longest = 'a' * 251 + '.bin'
+    tree.add('/Mixed/' + longest, b'long name')
+    mods = [('boot():/Mixed/Case-Name.Module', 'rr'), ('boot():/Mixed/' + longest, 'long')]
+    tree.add('/boot/limine.conf', modules_config(mods))
     m = iso_boot(t, tree)
     r = boot_report(t, m)
     t.expect_eq(r['module.00.hash'], fnv1a(data), 'Rock Ridge name found as written')
+    t.expect_eq(r['module.01.hash'], fnv1a(b'long name'), 'a 255-byte Rock Ridge name')
     t.expect_eq(r.int('module.00.media_type'), 1, '[spec] media type optical (PROTOCOL.md)')
     m.stop()
     tree = kernel_tree(t)
@@ -252,14 +317,13 @@ def fs_iso9660_rr_identifiers(t):
     data disks here, names keep their case. A path component longer than a
     Rock Ridge name can be stops the boot."""
     import os
-    from harness.env import which
     data = b'rock ridge module, newer ER\n' * 30
     root = t.path('isoroot-rr')
     os.makedirs(root)
     with open(os.path.join(root, 'MixedCase.Module'), 'wb') as f:
         f.write(data)
     new = t.path('ieee1282.iso')
-    subprocess.run([which('xorriso'), '-outdev', new, '-volid', 'RRNEW', '-compliance', 'new_rr',
+    subprocess.run([optional('xorriso'), '-outdev', new, '-volid', 'RRNEW', '-compliance', 'new_rr',
                     '-map', root, '/'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     draft = t.path('ieeep1282.iso')
     Iso(Tree({'/MixedCase.Module': data}), volid='RRDRAFT', hybrid=False).build(draft, t.workdir)
@@ -309,6 +373,24 @@ def fs_iso9660_plain(t):
     msg, _ = wait_panic(t, m)
     t.expect_eq(msg, f'limine: Failed to open module with path `boot():/boot/{long}`. Is the path correct?',
                 'a name only Joliet holds in full is not found')
+
+
+@check(ports=ALL_PORTS, tags=['fs', 'limine-protocol'])
+def fs_whole_disk_uuids(t):
+    """A file of a whole disk with a GPT, here a hybrid ISO, gets the UUID of
+    the disk alone, as part_uuid is that of a partition's filesystem
+    (PROTOCOL.md) [spec]."""
+    data = b'on a whole disk\n' * 20
+    iso = Iso({'/m.bin': data, '/efi.img': bytes(65536)}, volid='GPTCD', uefi_boot='/efi.img')
+    iso.build(t.path('gpt.iso'), t.workdir)
+    tree = kernel_tree(t)
+    t.limine_files(modules_config([('odd(1:):/m.bin', 'whole')]), tree)
+    m = t.boot(drives=[Drive(t.boot_disk(tree).path, bootindex=0), Drive(t.path('gpt.iso'), media='cdrom')])
+    r = boot_report(t, m)
+    check_file(t, r, 'module.00', path='/m.bin', data=data, string='whole', partition=0, media_type=1)
+    unset = '00000000-0000-0000-0000-000000000000'
+    t.require(r['module.00.gpt_disk_uuid'] != unset, 'the disk has a GPT')
+    t.expect_eq((r['module.00.gpt_part_uuid'], r['module.00.part_uuid']), (unset, unset), 'the other UUIDs')
 
 
 @check(ports=ALL_PORTS, tags=['fs'])
@@ -399,6 +481,30 @@ def fs_gzip(t):
     msg, _ = wait_panic(t, m)
     t.expect_eq(msg, 'Blake2b hash for URI `$boot():/boot/m.gz` does not match!',
                 'a hash of the inflated data does not match')
+
+
+@check(ports=ALL_PORTS, tags=['fs', 'hostile'])
+def fs_gzip_damaged(t):
+    """[intent] A module that does not inflate stops the boot: no gzip file at
+    all, one cut short, or one with a wrong CRC. A wallpaper or a font like
+    that is done without."""
+    packed = gzip.compress(bytes(range(256)) * 300, mtime=0)
+    damaged = {'/plain': bytes(range(256)) * 300, '/cut': packed[:len(packed) // 2],
+               '/crc': packed[:-8] + bytes(4) + packed[-4:]}
+    for path, data in damaged.items():
+        tree = kernel_tree(t)
+        tree.add(path, data)
+        t.limine_files(modules_config([(f'$boot():{path}', None)]), tree)
+        m = t.boot(t.boot_disk(tree))
+        t.expect_eq(wait_panic(t, m)[0], 'gzip: decompression error', path)
+        m.stop()
+        tree = kernel_tree(t)
+        tree.add(path, data)
+        t.limine_files(modules_config([], globals_=f'timeout: no\nwallpaper: $boot():{path}\n'
+                                      f'term_font: $boot():{path}\n'), tree)
+        m = t.boot(t.boot_disk(tree))
+        t.wait_text(m, 'ARROWS')
+        m.stop()
 
 
 def uri_media(t):

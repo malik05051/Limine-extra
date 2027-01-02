@@ -31,9 +31,6 @@ static inline void cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
     asm volatile ("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
 }
 
-void arch_init_output(void) {
-}
-
 void arch_out_char(char c) {
     outb(0xe9, (uint8_t)c);
 }
@@ -430,13 +427,18 @@ static void lapic_snapshot(volatile uint32_t *out) {
     }
 }
 
+static volatile bool ap_x2apic[MAX_APS];
+
 void arch_prepare_aps(void) {
     if (have_hhdm && !x2apic_mode() && xapic == NULL) {
-        xapic = map_phys(bsp_state[ST_APIC_BASE] & 0xfffff000, 4096);
+        xapic = map_phys(bsp_state[ST_APIC_BASE] & ~(uint64_t)0xfff, 4096);
     }
 }
 
 void arch_ap_hook(unsigned slot) {
+    if (slot < MAX_APS) {
+        ap_x2apic[slot] = x2apic_mode();
+    }
     if (slot < MAX_APS && (x2apic_mode() || xapic != NULL)) {
         lapic_snapshot(ap_lapic[slot]);
         ap_lapic_taken[slot] = true;
@@ -453,6 +455,7 @@ void arch_check_ap(int base_rev, unsigned slot, struct limine_mp_info *info) {
     check(st[ST_CR3] == bsp_state[ST_CR3], "x86.ap.cr3", "AP %u cr3 %lx, BSP %lx", slot,
           st[ST_CR3], bsp_state[ST_CR3]);
     check(memcmp(&st[ST_GDTR], &bsp_state[ST_GDTR], 10) == 0, "x86.ap.gdtr", "AP %u GDTR differs", slot);
+    check(ap_x2apic[slot] == x2apic_mode(), "x86.ap.apic_mode", "AP %u has another mode", slot);
     volatile uint32_t *l = ap_lapic[slot];
     if (ap_lapic_taken[slot]) {
         kprintf("K x86.ap.%u.lapic=svr %x tpr %x timer %x thermal %x perf %x lint0 %x lint1 %x "
@@ -561,7 +564,7 @@ static void check_lapic(int base_rev) {
     uint64_t base = bsp_state[ST_APIC_BASE];
     fact("x86.apic_mode", "%s", x2apic_mode() ? "x2apic" : "xapic");
     if (!x2apic_mode()) {
-        xapic = map_phys(base & 0xfffff000, 4096);
+        xapic = map_phys(base & ~(uint64_t)0xfff, 4096);
         if (xapic == NULL) {
             check(false, "x86.lapic_map", "could not map the local APIC");
             return;
@@ -572,6 +575,13 @@ static void check_lapic(int base_rev) {
     fact("x86.lapic", "svr %x tpr %x timer %x thermal %x perf %x lint0 %x lint1 %x error %x "
          "esr %x ext %x", snap[0], snap[1], snap[2], snap[3], snap[4], snap[5], snap[6], snap[7],
          snap[SNAPSHOT_ESR], snap[SNAPSHOT_EXT]);
+    uint32_t in_service = 0, requested = 0;
+    for (size_t i = 0; i < 8; i++) {
+        in_service |= lapic_read(0x100 + (uint32_t)i * 0x10);
+        requested |= lapic_read(0x200 + (uint32_t)i * 0x10);
+    }
+    check(in_service == 0, "x86.lapic_in_service", "an interrupt is in service");
+    fact("x86.lapic_requested", "%d", requested != 0);
     if (base_rev < 5) {
         return;
     }
@@ -667,8 +677,4 @@ void arch_check_late(int base_rev, uint64_t rsdp_phys) {
         report_vtd(find_sdt(rsdp_phys, "DMAR"));
         report_amdvi(find_sdt(rsdp_phys, "IVRS"));
     }
-}
-
-void arch_dtb(const void *dtb) {
-    (void)dtb;
 }

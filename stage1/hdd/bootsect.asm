@@ -82,7 +82,6 @@ start:
     mov eax, dword [di]
     mov ebp, dword [di+4]
     xor bx, bx
-    mov ecx, STAGE2_LOAD_MAX
     call read_sectors
     jc err.4
 
@@ -124,8 +123,8 @@ times 6 db 0
 
 ; Includes
 
-%include 'disk.asm'
-%include '../gdt.asm'
+%include 'stage1/hdd/disk.asm'
+%include 'stage1/gdt.asm'
 
 bits 32
 vector:
@@ -134,6 +133,8 @@ vector:
     mov fs, ebp
     mov gs, ebp
     mov ss, ebp
+    ; INT 13h may have destroyed the upper half.
+    movzx esp, sp
 
     and edx, 0xff
 
@@ -154,13 +155,11 @@ dw 0xaa55
 ; ********************* Stage 2 *********************
 
 decompressor:
-%strcat DECOMPRESSOR_PATH BUILDDIR, '/decompressor-build/decompressor.bin'
-incbin DECOMPRESSOR_PATH
+incbin 'decompressor-build/decompressor.bin'
 
 align 16
 stage2:
-%strcat STAGE2_PATH BUILDDIR, '/common-bios/stage2.bin.limlz'
-incbin STAGE2_PATH
+incbin 'common-bios/stage2.bin.limlz'
 .size: equ $ - stage2
 .fullsize: equ $ - decompressor
 
